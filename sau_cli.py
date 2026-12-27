@@ -8,7 +8,7 @@ from typing import Sequence
 
 from sau_commands import (
     article, douyin, kuaishou, xiaohongshu, bilibili, tencent, alipay, weibo,
-    hupu, facebook, facebook_page, instagram, youtube, baijiahao, dayu, xueqiu, zhihu, wechat,
+    hupu, facebook, facebook_page, instagram, tiktok, youtube, baijiahao, dayu, xueqiu, zhihu, wechat,
 )
 from sau_commands.arguments import resolve_account_file
 
@@ -26,6 +26,7 @@ PLATFORMS = {
     "facebook": facebook,
     "facebook-page": facebook_page,
     "instagram": instagram,
+    "tiktok": tiktok,
     "youtube": youtube,
     "baijiahao": baijiahao,
     "dayu": dayu,

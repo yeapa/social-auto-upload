@@ -31,6 +31,11 @@ def register(platform_parsers):
     for action_name in ("login", "check"):
         action_parser = kuaishou_actions.add_parser(action_name, help=f"Kuaishou {action_name}")
         action_parser.add_argument("--account", required=True, help="Kuaishou user-defined account_name")
+        action_parser.add_argument(
+            "--proxy",
+            default=None,
+            help="Optional HTTP/HTTPS/SOCKS5 proxy URL (supports http://user:pass@host:port); empty string forces direct",
+        )
         if action_name == "login":
             add_runtime_flags(action_parser)
 
@@ -43,6 +48,11 @@ def register(platform_parsers):
     kuaishou_upload_video_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
     kuaishou_upload_video_parser.add_argument("--thumbnail", type=existing_file_path, help="Optional thumbnail path")
     kuaishou_upload_video_parser.add_argument("--collection", default=None, help="Optional collection name to add the work into (must already exist)")
+    kuaishou_upload_video_parser.add_argument(
+        "--proxy",
+        default=None,
+        help="Optional HTTP/HTTPS/SOCKS5 proxy URL (supports http://user:pass@host:port); empty string forces direct",
+    )
     add_runtime_flags(kuaishou_upload_video_parser)
 
     kuaishou_upload_note_parser = kuaishou_actions.add_parser("upload-note", help="Upload one note to Kuaishou")
@@ -52,6 +62,11 @@ def register(platform_parsers):
     kuaishou_upload_note_parser.add_argument("--note", default="", help="Optional note content")
     kuaishou_upload_note_parser.add_argument("--tags", default="", help="Comma-separated tags, such as tag1,tag2")
     kuaishou_upload_note_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
+    kuaishou_upload_note_parser.add_argument(
+        "--proxy",
+        default=None,
+        help="Optional HTTP/HTTPS/SOCKS5 proxy URL (supports http://user:pass@host:port); empty string forces direct",
+    )
     add_runtime_flags(kuaishou_upload_note_parser)
 
 
@@ -68,6 +83,7 @@ class KuaishouVideoUploadRequest:
     debug: bool = True
     headless: bool = True
     collection_name: str | None = None
+    proxy: str | None = None
 
 
 @dataclass(slots=True)
@@ -81,23 +97,24 @@ class KuaishouNoteUploadRequest:
     publish_strategy: str = KUAISHOU_PUBLISH_STRATEGY_IMMEDIATE
     debug: bool = True
     headless: bool = True
+    proxy: str | None = None
 
 
-async def login_kuaishou_account(account_name: str, headless: bool = True) -> dict:
+async def login_kuaishou_account(account_name: str, headless: bool = True, proxy: str | None = None) -> dict:
     account_file = resolve_account_file("kuaishou", account_name)
-    return await ks_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    return await ks_setup(str(account_file), handle=True, return_detail=True, headless=headless, proxy=proxy)
 
 
-async def check_kuaishou_account(account_name: str) -> bool:
+async def check_kuaishou_account(account_name: str, proxy: str | None = None) -> bool:
     account_file = resolve_account_file("kuaishou", account_name)
     if not account_file.exists():
         return False
-    return await kuaishou_cookie_auth(str(account_file))
+    return await kuaishou_cookie_auth(str(account_file), proxy=proxy)
 
 
 async def upload_kuaishou_video(request: KuaishouVideoUploadRequest) -> Path:
     account_file = resolve_account_file("kuaishou", request.account_name)
-    is_ready = await ks_setup(str(account_file), handle=False)
+    is_ready = await ks_setup(str(account_file), handle=False, proxy=request.proxy)
     if not is_ready:
         raise RuntimeError(
             f"Kuaishou cookie is missing or expired: {account_file}. Run `sau kuaishou login --account {request.account_name}` first."
@@ -115,6 +132,7 @@ async def upload_kuaishou_video(request: KuaishouVideoUploadRequest) -> Path:
         debug=request.debug,
         headless=request.headless,
         collection_name=request.collection_name,
+        proxy=request.proxy,
     )
     await app.main()
     return account_file
@@ -122,7 +140,7 @@ async def upload_kuaishou_video(request: KuaishouVideoUploadRequest) -> Path:
 
 async def upload_kuaishou_note(request: KuaishouNoteUploadRequest) -> Path:
     account_file = resolve_account_file("kuaishou", request.account_name)
-    is_ready = await ks_setup(str(account_file), handle=False)
+    is_ready = await ks_setup(str(account_file), handle=False, proxy=request.proxy)
     if not is_ready:
         raise RuntimeError(
             f"Kuaishou cookie is missing or expired: {account_file}. Run `sau kuaishou login --account {request.account_name}` first."
@@ -138,6 +156,7 @@ async def upload_kuaishou_note(request: KuaishouNoteUploadRequest) -> Path:
         publish_strategy=request.publish_strategy,
         debug=request.debug,
         headless=request.headless,
+        proxy=request.proxy,
     )
     await app.main()
     return account_file
@@ -145,15 +164,16 @@ async def upload_kuaishou_note(request: KuaishouNoteUploadRequest) -> Path:
 
 async def run(args):
     """执行本平台命令；发布结果由平台实现核验。"""
+    proxy = getattr(args, "proxy", None)
     if args.action == "login":
-        result = await login_kuaishou_account(args.account, headless=args.headless)
+        result = await login_kuaishou_account(args.account, headless=args.headless, proxy=proxy)
         if not result["success"]:
             raise RuntimeError(result["message"])
         print(f"Kuaishou login flow completed: {result['account_file']}")
         return 0
 
     if args.action == "check":
-        is_valid = await check_kuaishou_account(args.account)
+        is_valid = await check_kuaishou_account(args.account, proxy=proxy)
         print("valid" if is_valid else "invalid")
         return 0 if is_valid else 1
 
@@ -172,6 +192,7 @@ async def run(args):
             debug=args.debug,
             headless=args.headless,
             collection_name=args.collection,
+            proxy=proxy,
         )
         await upload_kuaishou_video(request)
         print(f"Kuaishou video upload submitted: {request.video_file}")
@@ -188,6 +209,7 @@ async def run(args):
             publish_strategy=publish_strategy,
             debug=args.debug,
             headless=args.headless,
+            proxy=proxy,
         )
         await upload_kuaishou_note(request)
         print(f"Kuaishou note upload submitted: {len(request.image_files)} images")

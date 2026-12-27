@@ -34,6 +34,29 @@ KUAISHOU_UPLOAD_TIMEOUT_SECONDS = 480
 KUAISHOU_PUBLISH_ATTEMPTS = 3
 
 
+def _proxy_options(proxy: str | None) -> dict[str, str] | None:
+    address = (os.environ.get("SAU_KUAISHOU_PROXY", "") if proxy is None else proxy) or ""
+    address = address.strip()
+    return {"server": address} if address else None
+
+
+def _build_launch_kwargs(
+    headless: bool,
+    proxy: str | None = None,
+    executable_path: str | None = None,
+) -> dict:
+    kwargs: dict = {"headless": headless}
+    resolved_exec = LOCAL_CHROME_PATH if executable_path is None else executable_path
+    if resolved_exec:
+        kwargs["executable_path"] = resolved_exec
+    else:
+        kwargs["channel"] = "chromium"
+    proxy_cfg = _proxy_options(proxy)
+    if proxy_cfg is not None:
+        kwargs["proxy"] = proxy_cfg
+    return kwargs
+
+
 def _msg(emoji: str, text: str) -> str:
     return f"{emoji} {text}"
 
@@ -221,12 +244,9 @@ async def _is_ks_login_page_gone(page: Page) -> bool:
         return True
 
 
-async def cookie_auth(account_file):
+async def cookie_auth(account_file, proxy: str | None = None):
     async with async_playwright() as playwright:
-        if LOCAL_CHROME_PATH:
-            browser = await playwright.chromium.launch(headless=True, executable_path=LOCAL_CHROME_PATH)
-        else:
-            browser = await playwright.chromium.launch(headless=True, channel="chromium")
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=True, proxy=proxy))
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
@@ -266,14 +286,14 @@ async def cookie_auth(account_file):
             await browser.close()
 
 
-async def ks_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS, cdp_url: str | None = None):
+async def ks_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS, cdp_url: str | None = None, proxy: str | None = None):
     account_file = get_absolute_path(account_file, "ks_uploader")
-    if not os.path.exists(account_file) or not await cookie_auth(account_file):
+    if not os.path.exists(account_file) or not await cookie_auth(account_file, proxy=proxy):
         if not handle:
             result = _build_login_result(False, "cookie_invalid", "cookie文件不存在或已失效", account_file)
             return result if return_detail else False
         kuaishou_logger.info(_msg("🥹", "cookie 失效了，准备重新登录快手创作者平台"))
-        result = await get_ks_cookie(account_file, qrcode_callback=qrcode_callback, headless=headless, cdp_url=cdp_url)
+        result = await get_ks_cookie(account_file, qrcode_callback=qrcode_callback, headless=headless, cdp_url=cdp_url, proxy=proxy)
         return result if return_detail else result["success"]
 
     result = _build_login_result(True, "cookie_valid", "cookie有效", account_file)
@@ -287,6 +307,7 @@ async def get_ks_cookie(
     poll_interval: int = 3,
     max_checks: int = 100,
     cdp_url: str | None = None,
+    proxy: str | None = None,
 ):
     if headless:
         kuaishou_logger.info(_msg("🖼️", "快手登录将以无头模式运行，小人会输出终端二维码并保存本地二维码图片"))
@@ -297,10 +318,7 @@ async def get_ks_cookie(
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
             should_close_context = False
         else:
-            if LOCAL_CHROME_PATH:
-                browser = await playwright.chromium.launch(headless=headless, executable_path=LOCAL_CHROME_PATH)
-            else:
-                browser = await playwright.chromium.launch(headless=headless, channel="chromium")
+            browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=headless, proxy=proxy))
             context = await browser.new_context()
             should_close_context = True
         context = await set_init_script(context)
@@ -318,7 +336,7 @@ async def get_ks_cookie(
             for _ in range(max_checks):
                 if page.url.startswith(KUAISHOU_UPLOAD_URL) or await _is_ks_login_page_gone(page):
                     await context.storage_state(path=account_file)
-                    if await cookie_auth(account_file):
+                    if await cookie_auth(account_file, proxy=proxy):
                         kuaishou_logger.success(_msg("🥳", "快手扫码登录成功，小人开心收工"))
                         result = _build_login_result(True, "success", "快手扫码登录成功", account_file, qrcode_info, page.url)
                     else:
@@ -379,19 +397,21 @@ class KSBaseUploader(BaseVideoUploader):
         publish_strategy: str | None = None,
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
+        proxy: str | None = None,
     ):
         self.publish_date = publish_date
         self.account_file = str(account_file)
         self.publish_strategy = publish_strategy
         self.debug = debug
         self.headless = headless
+        self.proxy = proxy
         self.local_executable_path = LOCAL_CHROME_PATH
         self.date_format = "%Y-%m-%d %H:%M"
 
     async def validate_base_args(self):
         if not os.path.exists(self.account_file):
             raise RuntimeError(f"cookie文件不存在，请先完成快手登录: {self.account_file}")
-        if not await cookie_auth(self.account_file):
+        if not await cookie_auth(self.account_file, proxy=self.proxy):
             raise RuntimeError(f"cookie文件已失效，请先完成快手登录: {self.account_file}")
 
         if self.publish_strategy is None:
@@ -520,6 +540,7 @@ class KSVideo(KSBaseUploader):
         thumbnail_path=None,
         desc: str | None = None,
         collection_name: str | None = None,
+        proxy: str | None = None,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -527,6 +548,7 @@ class KSVideo(KSBaseUploader):
             publish_strategy=publish_strategy,
             debug=debug,
             headless=headless,
+            proxy=proxy,
         )
         self.title = title
         self.file_path = file_path
@@ -620,16 +642,13 @@ class KSVideo(KSBaseUploader):
         await self.validate_upload_args()
         kuaishou_logger.info(_msg("🥳", "上传前检查通过"))
 
-        if self.local_executable_path:
-            browser = await playwright.chromium.launch(
+        browser = await playwright.chromium.launch(
+            **_build_launch_kwargs(
                 headless=self.headless,
+                proxy=self.proxy,
                 executable_path=self.local_executable_path,
             )
-        else:
-            browser = await playwright.chromium.launch(
-                headless=self.headless,
-                channel="chromium",
-            )
+        )
         context = await browser.new_context(storage_state=self.account_file)
         context = await set_init_script(context)
 
@@ -763,6 +782,7 @@ class KSNote(KSBaseUploader):
         publish_strategy: str | None = None,
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
+        proxy: str | None = None,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -770,6 +790,7 @@ class KSNote(KSBaseUploader):
             publish_strategy=publish_strategy,
             debug=debug,
             headless=headless,
+            proxy=proxy,
         )
         self.image_paths = image_paths
         self.note = note or ""
@@ -881,16 +902,13 @@ class KSNote(KSBaseUploader):
         await self.validate_upload_args()
         kuaishou_logger.info(_msg("🥳", "图文上传前检查通过"))
 
-        if self.local_executable_path:
-            browser = await playwright.chromium.launch(
+        browser = await playwright.chromium.launch(
+            **_build_launch_kwargs(
                 headless=self.headless,
+                proxy=self.proxy,
                 executable_path=self.local_executable_path,
             )
-        else:
-            browser = await playwright.chromium.launch(
-                headless=self.headless,
-                channel="chromium",
-            )
+        )
         context = await browser.new_context(storage_state=self.account_file)
         context = await set_init_script(context)
 

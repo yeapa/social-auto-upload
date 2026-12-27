@@ -2,7 +2,11 @@
 import re
 from datetime import datetime
 
-from playwright.async_api import Playwright, async_playwright
+from pathlib import Path
+try:
+    from patchright.async_api import Playwright, async_playwright
+except ImportError:
+    from playwright.async_api import Playwright, async_playwright
 import os
 import asyncio
 
@@ -12,74 +16,163 @@ from utils.base_social_media import set_init_script
 from utils.files_times import get_absolute_path
 from utils.log import tiktok_logger
 
+TIKTOK_PROXY = os.environ.get("SAU_TIKTOK_PROXY", "").strip()
 
-async def cookie_auth(account_file):
+
+def _proxy_options(proxy: str | None) -> dict[str, str] | None:
+    address = (os.environ.get("SAU_TIKTOK_PROXY", "") if proxy is None else proxy) or ""
+    address = address.strip()
+    return {"server": address} if address else None
+
+
+def _build_launch_kwargs(
+    headless: bool,
+    proxy: str | None = None,
+    executable_path: str | None = None,
+    extra_args: list[str] | None = None,
+) -> dict:
+    kwargs: dict = {"headless": headless}
+    resolved_exec = LOCAL_CHROME_PATH if executable_path is None else executable_path
+    if resolved_exec:
+        kwargs["executable_path"] = resolved_exec
+    else:
+        kwargs["channel"] = "chromium"
+    args = ["--no-sandbox", "--disable-blink-features=AutomationControlled"]
+    if extra_args:
+        args.extend(extra_args)
+    kwargs["args"] = args
+    proxy_cfg = _proxy_options(proxy)
+    if proxy_cfg is not None:
+        kwargs["proxy"] = proxy_cfg
+    return kwargs
+
+
+def _resolve_account_file(account_file: str | Path) -> str:
+    path = Path(account_file).expanduser()
+    if path.is_absolute() or len(path.parts) > 1:
+        return str(path.resolve())
+    return get_absolute_path(str(account_file), "tk_uploader")
+
+
+async def cookie_auth(account_file, proxy: str | None = None):
+    account_file = _resolve_account_file(account_file)
+    if not os.path.exists(account_file):
+        return False
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=LOCAL_CHROME_HEADLESS)
-        context = await browser.new_context(storage_state=account_file)
-        context = await set_init_script(context)
-        # 创建一个新的页面
-        page = await context.new_page()
-        # 访问指定的 URL
-        await page.goto("https://www.tiktok.com/tiktokstudio/upload?lang=en")
-        await page.wait_for_load_state('networkidle')
+        browser = await playwright.chromium.launch(
+            **_build_launch_kwargs(headless=LOCAL_CHROME_HEADLESS, proxy=proxy)
+        )
         try:
-            # 选择所有的 select 元素
-            select_elements = await page.query_selector_all('select')
-            for element in select_elements:
-                class_name = await element.get_attribute('class')
-                # 使用正则表达式匹配特定模式的 class 名称
-                if re.match(r'tiktok-.*-SelectFormContainer.*', class_name):
-                    tiktok_logger.error("[+] cookie expired")
-                    return False
-            tiktok_logger.success("[+] cookie valid")
-            return True
-        except:
-            tiktok_logger.success("[+] cookie valid")
-            return True
+            context = await browser.new_context(storage_state=account_file)
+            context = await set_init_script(context)
+            # 创建一个新的页面
+            page = await context.new_page()
+            # 访问指定的 URL
+            await page.goto("https://www.tiktok.com/tiktokstudio/upload?lang=en")
+            await page.wait_for_load_state('networkidle')
+            if "/login" in page.url.lower():
+                tiktok_logger.error("[+] cookie expired")
+                return False
+            try:
+                # 选择所有的 select 元素
+                select_elements = await page.query_selector_all('select')
+                for element in select_elements:
+                    class_name = await element.get_attribute('class')
+                    # 使用正则表达式匹配特定模式的 class 名称
+                    if class_name and re.match(r'tiktok-.*-SelectFormContainer.*', class_name):
+                        tiktok_logger.error("[+] cookie expired")
+                        return False
+                tiktok_logger.success("[+] cookie valid")
+                return True
+            except Exception:
+                tiktok_logger.success("[+] cookie valid")
+                return True
+        finally:
+            await browser.close()
 
 
-async def tiktok_setup(account_file, handle=False):
-    account_file = get_absolute_path(account_file, "tk_uploader")
-    if not os.path.exists(account_file) or not await cookie_auth(account_file):
+async def tiktok_setup(
+    account_file,
+    handle=False,
+    return_detail: bool = False,
+    headless: bool = False,
+    proxy: str | None = None,
+):
+    account_file = _resolve_account_file(account_file)
+    if not os.path.exists(account_file) or not await cookie_auth(account_file, proxy=proxy):
         if not handle:
-            return False
+            result = {
+                "success": False,
+                "status": "cookie_invalid",
+                "message": "TikTok cookie文件不存在或已失效",
+                "account_file": str(account_file),
+            }
+            return result if return_detail else False
         tiktok_logger.info('[+] cookie file is not existed or expired. Now open the browser auto. Please login with your way(gmail phone, whatever, the cookie file will generated after login')
-        await get_tiktok_cookie(account_file)
-    return True
-
-
-async def get_tiktok_cookie(account_file):
-    async with async_playwright() as playwright:
-        options = {
-            'args': [
-                '--lang en-GB',
-            ],
-            'headless': LOCAL_CHROME_HEADLESS,  # Set headless option here
+        await get_tiktok_cookie(account_file, headless=headless, proxy=proxy)
+        ok = os.path.exists(account_file)
+        result = {
+            "success": ok,
+            "status": "logged_in" if ok else "failed",
+            "message": "TikTok 登录态已保存" if ok else "TikTok 登录态保存失败",
+            "account_file": str(account_file),
         }
+        return result if return_detail else ok
+    result = {
+        "success": True,
+        "status": "cookie_valid",
+        "message": "TikTok cookie有效",
+        "account_file": str(account_file),
+    }
+    return result if return_detail else True
+
+
+async def get_tiktok_cookie(account_file, headless: bool = False, proxy: str | None = None):
+    account_file = _resolve_account_file(account_file)
+    Path(account_file).parent.mkdir(parents=True, exist_ok=True)
+    async with async_playwright() as playwright:
+        launch_kwargs = _build_launch_kwargs(
+            headless=headless,
+            proxy=proxy,
+            extra_args=['--lang=en-GB'],
+        )
         # Make sure to run headed.
-        browser = await playwright.chromium.launch(**options)
-        # Setup context however you like.
-        context = await browser.new_context()  # Pass any options
-        context = await set_init_script(context)
-        # Pause the page, and start recording manually.
-        page = await context.new_page()
-        await page.goto("https://www.tiktok.com/login?lang=en")
-        await page.pause()
-        # 点击调试器的继续，保存cookie
-        await context.storage_state(path=account_file)
+        browser = await playwright.chromium.launch(**launch_kwargs)
+        try:
+            # Setup context however you like.
+            context = await browser.new_context()  # Pass any options
+            context = await set_init_script(context)
+            # Pause the page, and start recording manually.
+            page = await context.new_page()
+            await page.goto("https://www.tiktok.com/login?lang=en")
+            await page.pause()
+            # 点击调试器的继续，保存cookie
+            await context.storage_state(path=account_file)
+        finally:
+            await browser.close()
 
 
 class TiktokVideo(object):
-    def __init__(self, title, file_path, tags, publish_date, account_file, thumbnail_path=None):
+    def __init__(
+        self,
+        title,
+        file_path,
+        tags,
+        publish_date,
+        account_file,
+        thumbnail_path=None,
+        headless: bool = LOCAL_CHROME_HEADLESS,
+        proxy: str | None = None,
+    ):
         self.title = title
         self.file_path = file_path
         self.tags = tags
         self.publish_date = publish_date
         self.thumbnail_path = thumbnail_path
-        self.account_file = account_file
+        self.account_file = _resolve_account_file(account_file)
         self.local_executable_path = LOCAL_CHROME_PATH
-        self.headless = LOCAL_CHROME_HEADLESS
+        self.headless = headless
+        self.proxy = proxy
         self.locator_base = None
 
     async def set_schedule_time(self, page, publish_date):
@@ -147,7 +240,13 @@ class TiktokVideo(object):
         await file_chooser.set_files(self.file_path)
 
     async def upload(self, playwright: Playwright) -> None:
-        browser = await playwright.chromium.launch(headless=self.headless, executable_path=self.local_executable_path)
+        browser = await playwright.chromium.launch(
+            **_build_launch_kwargs(
+                headless=self.headless,
+                proxy=self.proxy,
+                executable_path=self.local_executable_path,
+            )
+        )
         context = await browser.new_context(storage_state=f"{self.account_file}")
         # context = await set_init_script(context)
         page = await context.new_page()

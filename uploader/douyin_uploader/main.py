@@ -25,6 +25,24 @@ DOUYIN_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 DOUYIN_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
 
 
+def _proxy_options(proxy: str | None) -> dict[str, str] | None:
+    address = (os.environ.get("SAU_DOUYIN_PROXY", "") if proxy is None else proxy) or ""
+    address = address.strip()
+    return {"server": address} if address else None
+
+
+def _build_launch_kwargs(headless: bool, proxy: str | None = None) -> dict:
+    kwargs: dict = {
+        "headless": headless,
+        "channel": "chromium",
+        "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"],
+    }
+    proxy_cfg = _proxy_options(proxy)
+    if proxy_cfg is not None:
+        kwargs["proxy"] = proxy_cfg
+    return kwargs
+
+
 def _msg(emoji: str, text: str) -> str:
     return f"{emoji} {text}"
 
@@ -109,12 +127,12 @@ def _build_login_result(success: bool, status: str, message: str, account_file: 
     }
 
 
-async def cookie_auth(account_file):
+async def cookie_auth(account_file, proxy: str | None = None):
     if not os.path.exists(account_file):
         return False
 
     use_headless = os.environ.get("DOUYIN_COOKIE_AUTH_HEADLESS", "true").lower() in ("1", "true", "yes")
-    launch_kwargs = {"headless": use_headless, "channel": "chromium", "args": ["--no-sandbox", "--disable-blink-features=AutomationControlled"]}
+    launch_kwargs = _build_launch_kwargs(headless=use_headless, proxy=proxy)
     for _attempt in range(3):
         async with async_playwright() as playwright:
             browser = await playwright.chromium.launch(**launch_kwargs)
@@ -134,13 +152,13 @@ async def cookie_auth(account_file):
     return False
 
 
-async def douyin_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS, cdp_url: str | None = None):
-    if not os.path.exists(account_file) or not await cookie_auth(account_file):
+async def douyin_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS, cdp_url: str | None = None, proxy: str | None = None):
+    if not os.path.exists(account_file) or not await cookie_auth(account_file, proxy=proxy):
         if not handle:
             result = _build_login_result(False, "cookie_invalid", "cookie文件不存在或已失效", account_file)
             return result if return_detail else False
         douyin_logger.info(_msg("🥹", "cookie 失效了，准备打开浏览器重新登录"))
-        result = await douyin_cookie_gen(account_file, qrcode_callback=qrcode_callback, headless=headless, cdp_url=cdp_url)
+        result = await douyin_cookie_gen(account_file, qrcode_callback=qrcode_callback, headless=headless, cdp_url=cdp_url, proxy=proxy)
         return result if return_detail else result["success"]
 
     result = _build_login_result(True, "cookie_valid", "cookie有效", account_file)
@@ -269,6 +287,7 @@ async def douyin_cookie_gen(
     max_checks: int = 60,
     headless: bool = LOCAL_CHROME_HEADLESS,
     cdp_url: str | None = None,
+    proxy: str | None = None,
 ):
     async with async_playwright() as playwright:
         if cdp_url:
@@ -276,7 +295,7 @@ async def douyin_cookie_gen(
             context = browser.contexts[0] if browser.contexts else await browser.new_context()
             should_close_context = False
         else:
-            browser = await playwright.chromium.launch(headless=headless, channel="chromium")
+            browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=headless, proxy=proxy))
             context = await browser.new_context()
             should_close_context = True
         context = await set_init_script(context)
@@ -338,6 +357,7 @@ class DouYinBaseUploader(BaseVideoUploader):
         publish_strategy: str = DOUYIN_PUBLISH_STRATEGY_IMMEDIATE,
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
+        proxy: str | None = None,
     ):
         self.publish_date = publish_date
         self.account_file = account_file
@@ -346,11 +366,12 @@ class DouYinBaseUploader(BaseVideoUploader):
         self.date_format = "%Y年%m月%d日 %H:%M"
         self.local_executable_path = LOCAL_CHROME_PATH
         self.headless = headless
+        self.proxy = proxy
 
     async def validate_base_args(self):
         if not os.path.exists(self.account_file):
             raise RuntimeError(f"cookie文件不存在，请先完成抖音登录: {self.account_file}")
-        if not await cookie_auth(self.account_file):
+        if not await cookie_auth(self.account_file, proxy=self.proxy):
             raise RuntimeError(f"cookie文件已失效，请先完成抖音登录: {self.account_file}")
         if self.publish_strategy not in {DOUYIN_PUBLISH_STRATEGY_IMMEDIATE, DOUYIN_PUBLISH_STRATEGY_SCHEDULED}:
             raise ValueError(f"不支持的发布策略: {self.publish_strategy}")
@@ -643,6 +664,7 @@ class DouYinVideo(DouYinBaseUploader):
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
         declaration: str | None = None,
+        proxy: str | None = None,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -650,6 +672,7 @@ class DouYinVideo(DouYinBaseUploader):
             publish_strategy=publish_strategy,
             debug=debug,
             headless=headless,
+            proxy=proxy,
         )
         self.title = title
         self.file_path = file_path
@@ -973,7 +996,7 @@ class DouYinVideo(DouYinBaseUploader):
         await self.validate_upload_args()
         douyin_logger.info(_msg("🥳", "上传前检查通过"))
 
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless, proxy=self.proxy))
         context = await browser.new_context(
             storage_state=f"{self.account_file}",
             permissions=["geolocation"],
@@ -1136,6 +1159,7 @@ class DouYinNote(DouYinBaseUploader):
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
         bgm: str = "",
+        proxy: str | None = None,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -1143,6 +1167,7 @@ class DouYinNote(DouYinBaseUploader):
             publish_strategy=publish_strategy,
             debug=debug,
             headless=headless,
+            proxy=proxy,
         )
         self.image_paths = image_paths
         self.note = note or ""
@@ -1232,7 +1257,7 @@ class DouYinNote(DouYinBaseUploader):
         await self.validate_upload_args()
         douyin_logger.info(_msg("🥳", "图文上传前检查通过"))
 
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium", args=["--no-sandbox", "--disable-blink-features=AutomationControlled"])
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless, proxy=self.proxy))
         context = await browser.new_context(
             storage_state=f"{self.account_file}",
             permissions=["geolocation"],

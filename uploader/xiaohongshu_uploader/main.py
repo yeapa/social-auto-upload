@@ -30,6 +30,24 @@ XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
 
 
+def _proxy_options(proxy: str | None) -> dict[str, str] | None:
+    address = (os.environ.get("SAU_XHS_PROXY", "") if proxy is None else proxy) or ""
+    address = address.strip()
+    return {"server": address} if address else None
+
+
+def _build_launch_kwargs(headless: bool, proxy: str | None = None) -> dict:
+    kwargs: dict = {"headless": headless}
+    if LOCAL_CHROME_PATH:
+        kwargs["executable_path"] = LOCAL_CHROME_PATH
+    else:
+        kwargs["channel"] = "chromium"
+    proxy_cfg = _proxy_options(proxy)
+    if proxy_cfg is not None:
+        kwargs["proxy"] = proxy_cfg
+    return kwargs
+
+
 def _build_xhs_creator_url(path: str) -> str:
     base_url = os.getenv(
         XHS_CREATOR_BASE_URL_ENV,
@@ -174,15 +192,12 @@ async def _is_xhs_login_completed(page: Page) -> bool:
         return True
 
 
-async def cookie_auth(account_file):
+async def cookie_auth(account_file, proxy: str | None = None):
     if not os.path.exists(account_file):
         return False
 
     async with async_playwright() as playwright:
-        if LOCAL_CHROME_PATH:
-            browser = await playwright.chromium.launch(headless=True, executable_path=LOCAL_CHROME_PATH)
-        else:
-            browser = await playwright.chromium.launch(headless=True, channel="chromium")
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=True, proxy=proxy))
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
@@ -222,8 +237,9 @@ async def xiaohongshu_setup(
     return_detail=False,
     qrcode_callback=None,
     headless: bool = LOCAL_CHROME_HEADLESS,
+    proxy: str | None = None,
 ):
-    if not os.path.exists(account_file) or not await cookie_auth(account_file):
+    if not os.path.exists(account_file) or not await cookie_auth(account_file, proxy=proxy):
         if not handle:
             result = _build_login_result(False, "cookie_invalid", "cookie文件不存在或已失效", account_file)
             return result if return_detail else False
@@ -232,6 +248,7 @@ async def xiaohongshu_setup(
             account_file,
             qrcode_callback=qrcode_callback,
             headless=headless,
+            proxy=proxy,
         )
         return result if return_detail else result["success"]
 
@@ -245,6 +262,7 @@ async def xiaohongshu_cookie_gen(
     poll_interval: int = 3,
     max_checks: int = 100,
     headless: bool = LOCAL_CHROME_HEADLESS,
+    proxy: str | None = None,
 ):
     if headless:
         xiaohongshu_logger.info(_msg("🖼️", "小红书登录将以无头模式运行，小人会输出终端二维码并保存本地二维码图片"))
@@ -253,7 +271,7 @@ async def xiaohongshu_cookie_gen(
     account_path.parent.mkdir(parents=True, exist_ok=True)
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(headless=headless, channel="chromium")
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=headless, proxy=proxy))
         context = await browser.new_context()
         context = await set_init_script(context)
         qrcode_path = None
@@ -270,7 +288,7 @@ async def xiaohongshu_cookie_gen(
                 if await _is_xhs_login_completed(page):
                     await asyncio.sleep(2)
                     await context.storage_state(path=account_file)
-                    if await cookie_auth(account_file):
+                    if await cookie_auth(account_file, proxy=proxy):
                         xiaohongshu_logger.success(_msg("🥳", "小红书扫码登录成功，小人开心收工"))
                         result = _build_login_result(True, "success", "小红书扫码登录成功", account_file, qrcode_info, page.url)
                     else:
@@ -314,6 +332,7 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
         publish_strategy: str = XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE,
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
+        proxy: str | None = None,
     ):
         self.publish_date = publish_date
         self.account_file = str(account_file)
@@ -322,11 +341,12 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
         self.date_format = "%Y年%m月%d日 %H:%M"
         self.local_executable_path = LOCAL_CHROME_PATH
         self.headless = headless
+        self.proxy = proxy
 
     async def validate_base_args(self):
         if not os.path.exists(self.account_file):
             raise RuntimeError(f"cookie文件不存在，请先完成小红书登录: {self.account_file}")
-        if not await cookie_auth(self.account_file):
+        if not await cookie_auth(self.account_file, proxy=self.proxy):
             raise RuntimeError(f"cookie文件已失效，请先完成小红书登录: {self.account_file}")
 
         if self.publish_strategy not in {
@@ -534,6 +554,7 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
         publish_strategy: str = XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE,
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
+        proxy: str | None = None,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -541,6 +562,7 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
             publish_strategy=publish_strategy,
             debug=debug,
             headless=headless,
+            proxy=proxy,
         )
         self.title = title
         self.file_path = file_path
@@ -702,7 +724,7 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、视频文件、封面和发布时间"))
         await self.validate_upload_args()
         xiaohongshu_logger.info(_msg("🥳", "上传前检查通过"))
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium")
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless, proxy=self.proxy))
         context = await browser.new_context(
             permissions=["geolocation"],
             storage_state=self.account_file,
@@ -739,6 +761,7 @@ class XiaoHongShuNote(XiaoHongShuBaseUploader):
         publish_strategy: str = XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE,
         debug: bool = DEBUG_MODE,
         headless: bool = LOCAL_CHROME_HEADLESS,
+        proxy: str | None = None,
     ):
         super().__init__(
             publish_date=publish_date,
@@ -746,6 +769,7 @@ class XiaoHongShuNote(XiaoHongShuBaseUploader):
             publish_strategy=publish_strategy,
             debug=debug,
             headless=headless,
+            proxy=proxy,
         )
         self.image_paths = image_paths
         self.note = note or ""
@@ -825,7 +849,7 @@ class XiaoHongShuNote(XiaoHongShuBaseUploader):
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、图片和发布时间"))
         await self.validate_upload_args()
         xiaohongshu_logger.info(_msg("🥳", "图文上传前检查通过"))
-        browser = await playwright.chromium.launch(headless=self.headless, channel="chromium")
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless, proxy=self.proxy))
         context = await browser.new_context(
             permissions=["geolocation"],
             storage_state=self.account_file,

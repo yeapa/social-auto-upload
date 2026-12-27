@@ -60,10 +60,19 @@ async def _emit_qrcode_callback(qrcode_callback, payload: dict):
         await callback_result
 
 
-def _build_launch_kwargs(headless: bool) -> dict:
-    launch_kwargs = {"headless": headless}
+def _proxy_options(proxy: str | None) -> dict[str, str] | None:
+    address = (os.environ.get("SAU_WEIBO_PROXY", "") if proxy is None else proxy) or ""
+    address = address.strip()
+    return {"server": address} if address else None
+
+
+def _build_launch_kwargs(headless: bool, proxy: str | None = None) -> dict:
+    launch_kwargs: dict = {"headless": headless}
     if LOCAL_CHROME_PATH:
         launch_kwargs["executable_path"] = LOCAL_CHROME_PATH
+    proxy_cfg = _proxy_options(proxy)
+    if proxy_cfg is not None:
+        launch_kwargs["proxy"] = proxy_cfg
     return launch_kwargs
 
 
@@ -153,7 +162,7 @@ async def _is_login_completed(page: Page) -> bool:
     return False
 
 
-async def weibo_cookie_gen(account_file, qrcode_callback=None, poll_interval: int = 3, max_checks: int = 120, headless: bool = LOCAL_CHROME_HEADLESS):
+async def weibo_cookie_gen(account_file, qrcode_callback=None, poll_interval: int = 3, max_checks: int = 120, headless: bool = LOCAL_CHROME_HEADLESS, proxy: str | None = None):
     """无头/有头扫码登录微博，保存 cookie。
 
     流程：直接打开微博 passport 扫码页 → 截取二维码 → 等待扫码完成（跳转回首页）→ 保存 storage_state。
@@ -165,7 +174,7 @@ async def weibo_cookie_gen(account_file, qrcode_callback=None, poll_interval: in
     result = _build_login_result(False, "failed", "微博登录失败", account_file)
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=headless))
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=headless, proxy=proxy))
         context = await browser.new_context()
         try:
             page = await context.new_page()
@@ -219,11 +228,11 @@ async def weibo_cookie_gen(account_file, qrcode_callback=None, poll_interval: in
     return result
 
 
-async def cookie_auth(account_file):
+async def cookie_auth(account_file, proxy: str | None = None):
     """验证微博 cookie 是否有效。访问首页，检测是否出现登录提示。"""
     account_file = _resolve_account_file(account_file)
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=True))
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=True, proxy=proxy))
         try:
             context = await browser.new_context(storage_state=account_file)
             page = await context.new_page()
@@ -250,15 +259,15 @@ async def cookie_auth(account_file):
             await browser.close()
 
 
-async def weibo_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS):
+async def weibo_setup(account_file, handle=False, return_detail=False, qrcode_callback=None, headless: bool = LOCAL_CHROME_HEADLESS, proxy: str | None = None):
     """统一入口：检查 cookie → 如无效且 handle=True 则触发扫码登录。"""
     account_file = _resolve_account_file(account_file)
-    if not os.path.exists(account_file) or not await cookie_auth(account_file):
+    if not os.path.exists(account_file) or not await cookie_auth(account_file, proxy=proxy):
         if not handle:
             result = _build_login_result(False, "cookie_invalid", "cookie 文件不存在或已失效", account_file)
             return result if return_detail else False
         weibo_logger.info(_msg("🥹", "cookie 文件不存在或已失效，自动打开浏览器请扫码登录"))
-        result = await weibo_cookie_gen(account_file, qrcode_callback=qrcode_callback, headless=headless)
+        result = await weibo_cookie_gen(account_file, qrcode_callback=qrcode_callback, headless=headless, proxy=proxy)
         return result if return_detail else result["success"]
 
     result = _build_login_result(True, "cookie_valid", "cookie 有效", account_file)
@@ -285,6 +294,7 @@ class WeiBoVideo(BaseVideoUploader):
         collection_name: str | None = None,
         debug: bool = True,
         headless: bool = LOCAL_CHROME_HEADLESS,
+        proxy: str | None = None,
     ):
         self.title = title
         self.file_path = file_path
@@ -296,13 +306,14 @@ class WeiBoVideo(BaseVideoUploader):
         self.collection_name = collection_name
         self.debug = debug
         self.headless = headless
+        self.proxy = proxy
         self.local_executable_path = LOCAL_CHROME_PATH
         self.max_title_length = 30
 
     async def validate_upload_args(self):
         if not os.path.exists(self.account_file):
             raise RuntimeError(f"cookie文件不存在，请先完成微博登录: {self.account_file}")
-        if not await cookie_auth(self.account_file):
+        if not await cookie_auth(self.account_file, proxy=self.proxy):
             raise RuntimeError(f"cookie文件已失效，请先完成微博登录: {self.account_file}")
         if not self.title or not str(self.title).strip():
             raise ValueError("视频标题不能为空")
@@ -320,7 +331,7 @@ class WeiBoVideo(BaseVideoUploader):
         await self.validate_upload_args()
         weibo_logger.info(_msg("🥳", "上传前检查通过"))
 
-        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless))
+        browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=self.headless, proxy=self.proxy))
         context = await browser.new_context(
             storage_state=self.account_file,
             viewport={"width": 1280, "height": 2000},  # 高视口，确保发布按钮等在可视区

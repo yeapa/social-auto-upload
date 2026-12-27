@@ -32,6 +32,11 @@ def register(platform_parsers):
     for action_name in ("login", "check"):
         action_parser = xiaohongshu_actions.add_parser(action_name, help=f"Xiaohongshu {action_name}")
         action_parser.add_argument("--account", required=True, help="Xiaohongshu user-defined account_name")
+        action_parser.add_argument(
+            "--proxy",
+            default=None,
+            help="Optional HTTP/HTTPS/SOCKS5 proxy URL (supports http://user:pass@host:port); empty string forces direct",
+        )
         if action_name == "login":
             add_runtime_flags(action_parser)
 
@@ -43,6 +48,11 @@ def register(platform_parsers):
     xiaohongshu_upload_video_parser.add_argument("--tags", default="", help="Comma-separated tags, such as tag1,tag2")
     xiaohongshu_upload_video_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
     xiaohongshu_upload_video_parser.add_argument("--thumbnail", type=existing_file_path, help="Optional thumbnail path")
+    xiaohongshu_upload_video_parser.add_argument(
+        "--proxy",
+        default=None,
+        help="Optional HTTP/HTTPS/SOCKS5 proxy URL (supports http://user:pass@host:port); empty string forces direct",
+    )
     add_runtime_flags(xiaohongshu_upload_video_parser)
 
     xiaohongshu_upload_note_parser = xiaohongshu_actions.add_parser("upload-note", help="Upload one note to Xiaohongshu")
@@ -52,6 +62,11 @@ def register(platform_parsers):
     xiaohongshu_upload_note_parser.add_argument("--note", default="", help="Optional note content")
     xiaohongshu_upload_note_parser.add_argument("--tags", default="", help="Comma-separated tags, such as tag1,tag2")
     xiaohongshu_upload_note_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
+    xiaohongshu_upload_note_parser.add_argument(
+        "--proxy",
+        default=None,
+        help="Optional HTTP/HTTPS/SOCKS5 proxy URL (supports http://user:pass@host:port); empty string forces direct",
+    )
     add_runtime_flags(xiaohongshu_upload_note_parser)
 
 
@@ -67,6 +82,7 @@ class XiaohongshuVideoUploadRequest:
     publish_strategy: str = XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE
     debug: bool = True
     headless: bool = True
+    proxy: str | None = None
 
 
 @dataclass(slots=True)
@@ -80,23 +96,24 @@ class XiaohongshuNoteUploadRequest:
     publish_strategy: str = XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE
     debug: bool = True
     headless: bool = True
+    proxy: str | None = None
 
 
-async def login_xiaohongshu_account(account_name: str, headless: bool = True) -> dict:
+async def login_xiaohongshu_account(account_name: str, headless: bool = True, proxy: str | None = None) -> dict:
     account_file = resolve_account_file("xiaohongshu", account_name)
-    return await xiaohongshu_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    return await xiaohongshu_setup(str(account_file), handle=True, return_detail=True, headless=headless, proxy=proxy)
 
 
-async def check_xiaohongshu_account(account_name: str) -> bool:
+async def check_xiaohongshu_account(account_name: str, proxy: str | None = None) -> bool:
     account_file = resolve_account_file("xiaohongshu", account_name)
     if not account_file.exists():
         return False
-    return await xiaohongshu_cookie_auth(str(account_file))
+    return await xiaohongshu_cookie_auth(str(account_file), proxy=proxy)
 
 
 async def upload_xiaohongshu_video(request: XiaohongshuVideoUploadRequest) -> Path:
     account_file = resolve_account_file("xiaohongshu", request.account_name)
-    is_ready = await xiaohongshu_setup(str(account_file), handle=False)
+    is_ready = await xiaohongshu_setup(str(account_file), handle=False, proxy=request.proxy)
     if not is_ready:
         raise RuntimeError(
             f"Xiaohongshu cookie is missing or expired: {account_file}. Run `sau xiaohongshu login --account {request.account_name}` first."
@@ -113,6 +130,7 @@ async def upload_xiaohongshu_video(request: XiaohongshuVideoUploadRequest) -> Pa
         publish_strategy=request.publish_strategy,
         debug=request.debug,
         headless=request.headless,
+        proxy=request.proxy,
     )
     await app.main()
     return account_file
@@ -120,7 +138,7 @@ async def upload_xiaohongshu_video(request: XiaohongshuVideoUploadRequest) -> Pa
 
 async def upload_xiaohongshu_note(request: XiaohongshuNoteUploadRequest) -> Path:
     account_file = resolve_account_file("xiaohongshu", request.account_name)
-    is_ready = await xiaohongshu_setup(str(account_file), handle=False)
+    is_ready = await xiaohongshu_setup(str(account_file), handle=False, proxy=request.proxy)
     if not is_ready:
         raise RuntimeError(
             f"Xiaohongshu cookie is missing or expired: {account_file}. Run `sau xiaohongshu login --account {request.account_name}` first."
@@ -137,6 +155,7 @@ async def upload_xiaohongshu_note(request: XiaohongshuNoteUploadRequest) -> Path
         publish_strategy=request.publish_strategy,
         debug=request.debug,
         headless=request.headless,
+        proxy=request.proxy,
     )
     await app.main()
     return account_file
@@ -144,15 +163,16 @@ async def upload_xiaohongshu_note(request: XiaohongshuNoteUploadRequest) -> Path
 
 async def run(args):
     """执行本平台命令；发布结果由平台实现核验。"""
+    proxy = getattr(args, "proxy", None)
     if args.action == "login":
-        result = await login_xiaohongshu_account(args.account, headless=args.headless)
+        result = await login_xiaohongshu_account(args.account, headless=args.headless, proxy=proxy)
         if not result["success"]:
             raise RuntimeError(result["message"])
         print(f"Xiaohongshu login flow completed: {result['account_file']}")
         return 0
 
     if args.action == "check":
-        is_valid = await check_xiaohongshu_account(args.account)
+        is_valid = await check_xiaohongshu_account(args.account, proxy=proxy)
         print("valid" if is_valid else "invalid")
         return 0 if is_valid else 1
 
@@ -176,6 +196,7 @@ async def run(args):
             publish_strategy=publish_strategy,
             debug=args.debug,
             headless=args.headless,
+            proxy=proxy,
         )
         await upload_xiaohongshu_video(request)
         print(f"Xiaohongshu video upload submitted: {request.video_file}")
@@ -196,6 +217,7 @@ async def run(args):
             publish_strategy=publish_strategy,
             debug=args.debug,
             headless=args.headless,
+            proxy=proxy,
         )
         await upload_xiaohongshu_note(request)
         print(f"Xiaohongshu note upload submitted: {len(request.image_files)} images")

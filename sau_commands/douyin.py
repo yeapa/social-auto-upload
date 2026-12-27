@@ -32,6 +32,11 @@ def register(platform_parsers):
     for action_name in ("login", "check"):
         action_parser = douyin_actions.add_parser(action_name, help=f"Douyin {action_name}")
         action_parser.add_argument("--account", required=True, help="Douyin user-defined account_name")
+        action_parser.add_argument(
+            "--proxy",
+            default=None,
+            help="Optional HTTP/HTTPS/SOCKS5 proxy URL (supports http://user:pass@host:port); empty string forces direct",
+        )
         if action_name == "login":
             add_runtime_flags(action_parser)
 
@@ -52,6 +57,11 @@ def register(platform_parsers):
         help="Exact Douyin self-declaration option text; omitted means do not set one",
     )
     upload_video_parser.add_argument("--collection", default=None, help="Optional collection name to add the work into (must already exist)")
+    upload_video_parser.add_argument(
+        "--proxy",
+        default=None,
+        help="Optional HTTP/HTTPS/SOCKS5 proxy URL (supports http://user:pass@host:port); empty string forces direct",
+    )
     add_runtime_flags(upload_video_parser)
 
     upload_note_parser = douyin_actions.add_parser("upload-note", help="Upload one note to Douyin")
@@ -63,6 +73,11 @@ def register(platform_parsers):
     upload_note_parser.add_argument("--tags", default="", help="Comma-separated tags, such as tag1,tag2")
     upload_note_parser.add_argument("--bgm", default="", help="BGM music name to search and select")
     upload_note_parser.add_argument("--schedule", type=schedule_value, help=f"Schedule time in {schedule_help}")
+    upload_note_parser.add_argument(
+        "--proxy",
+        default=None,
+        help="Optional HTTP/HTTPS/SOCKS5 proxy URL (supports http://user:pass@host:port); empty string forces direct",
+    )
     add_runtime_flags(upload_note_parser)
 
 
@@ -84,6 +99,7 @@ class DouyinVideoUploadRequest:
     headless: bool = True
     declaration: str | None = None
     collection_name: str | None = None
+    proxy: str | None = None
 
 
 @dataclass(slots=True)
@@ -98,23 +114,24 @@ class DouyinNoteUploadRequest:
     debug: bool = True
     headless: bool = True
     bgm: str = ""
+    proxy: str | None = None
 
 
-async def login_douyin_account(account_name: str, headless: bool = True) -> dict:
+async def login_douyin_account(account_name: str, headless: bool = True, proxy: str | None = None) -> dict:
     account_file = resolve_account_file("douyin", account_name)
-    return await douyin_setup(str(account_file), handle=True, return_detail=True, headless=headless)
+    return await douyin_setup(str(account_file), handle=True, return_detail=True, headless=headless, proxy=proxy)
 
 
-async def check_douyin_account(account_name: str) -> bool:
+async def check_douyin_account(account_name: str, proxy: str | None = None) -> bool:
     account_file = resolve_account_file("douyin", account_name)
     if not account_file.exists():
         return False
-    return await douyin_cookie_auth(str(account_file))
+    return await douyin_cookie_auth(str(account_file), proxy=proxy)
 
 
 async def upload_video(request: DouyinVideoUploadRequest) -> Path:
     account_file = resolve_account_file("douyin", request.account_name)
-    is_ready = await douyin_setup(str(account_file), handle=False)
+    is_ready = await douyin_setup(str(account_file), handle=False, proxy=request.proxy)
     if not is_ready:
         raise RuntimeError(
             f"Douyin cookie is missing or expired: {account_file}. Run `sau douyin login --account {request.account_name}` first."
@@ -140,6 +157,7 @@ async def upload_video(request: DouyinVideoUploadRequest) -> Path:
         debug=request.debug,
         headless=request.headless,
         collection_name=request.collection_name,
+        proxy=request.proxy,
     )
     await app.douyin_upload_video()
     return account_file
@@ -147,7 +165,7 @@ async def upload_video(request: DouyinVideoUploadRequest) -> Path:
 
 async def upload_note(request: DouyinNoteUploadRequest) -> Path:
     account_file = resolve_account_file("douyin", request.account_name)
-    is_ready = await douyin_setup(str(account_file), handle=False)
+    is_ready = await douyin_setup(str(account_file), handle=False, proxy=request.proxy)
     if not is_ready:
         raise RuntimeError(
             f"Douyin cookie is missing or expired: {account_file}. Run `sau douyin login --account {request.account_name}` first."
@@ -164,6 +182,7 @@ async def upload_note(request: DouyinNoteUploadRequest) -> Path:
         debug=request.debug,
         headless=request.headless,
         bgm=request.bgm,
+        proxy=request.proxy,
     )
     await app.douyin_upload_note()
     return account_file
@@ -172,14 +191,14 @@ async def upload_note(request: DouyinNoteUploadRequest) -> Path:
 async def run(args):
     """执行本平台命令；发布结果由平台实现核验。"""
     if args.action == "login":
-        result = await login_douyin_account(args.account, headless=args.headless)
+        result = await login_douyin_account(args.account, headless=args.headless, proxy=args.proxy)
         if not result["success"]:
             raise RuntimeError(result["message"])
         print(f"Douyin login flow completed: {result['account_file']}")
         return 0
 
     if args.action == "check":
-        is_valid = await check_douyin_account(args.account)
+        is_valid = await check_douyin_account(args.account, proxy=args.proxy)
         print("valid" if is_valid else "invalid")
         return 0 if is_valid else 1
 
@@ -203,6 +222,7 @@ async def run(args):
             debug=args.debug,
             headless=args.headless,
             collection_name=args.collection,
+            proxy=args.proxy,
         )
         await upload_video(request)
         print(f"Douyin video upload submitted: {request.video_file}")
@@ -229,6 +249,7 @@ async def run(args):
             debug=args.debug,
             headless=args.headless,
             bgm=args.bgm or "",
+            proxy=args.proxy,
         )
         await upload_note(request)
         print(f"Douyin note upload submitted: {len(request.image_files)} images")
