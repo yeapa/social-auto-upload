@@ -23,7 +23,7 @@ from utils.log import xiaohongshu_logger
 
 XHS_DEFAULT_CREATOR_BASE_URL = "https://creator.xiaohongshu.com"
 XHS_CREATOR_BASE_URL_ENV = "SAU_XHS_CREATOR_BASE_URL"
-XHS_PUBLISH_SUCCESS_URL_PATTERN = "**/publish/success?**"
+XHS_PUBLISH_SUCCESS_URL_PATTERN = "**/publish/success*"
 XHS_LOGIN_BOX_SELECTOR = "div[class*='login-box']"
 XHS_LOGIN_SWITCH_SELECTOR = "img.css-wemwzq"
 XIAOHONGSHU_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
@@ -546,6 +546,81 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
             except Exception:
                 pass
 
+    async def _is_publish_succeeded(self, page: Page) -> bool:
+        if "/publish/success" in page.url:
+            return True
+        try:
+            success_tip = page.get_by_text("发布成功", exact=False).first
+            if await success_tip.count() and await success_tip.is_visible():
+                return True
+        except Exception:
+            pass
+        return False
+
+    async def _submit_and_wait_success(
+        self,
+        page: Page,
+        content_label: str,
+        max_wait_seconds: int = 300,
+    ) -> None:
+        button_text = (
+            "定时发布"
+            if self.publish_strategy == XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED
+            else "发布"
+        )
+        deadline = asyncio.get_running_loop().time() + max_wait_seconds
+        while asyncio.get_running_loop().time() < deadline:
+            if await self._is_publish_succeeded(page):
+                xiaohongshu_logger.success(_msg("🥳", f"{content_label}发布成功，小人开心收工"))
+                return
+
+            try:
+                publish_btn = page.locator(f'button:has-text("{button_text}")').first
+                if await publish_btn.count() and await publish_btn.is_visible():
+                    if await publish_btn.is_enabled():
+                        await publish_btn.click(timeout=10000)
+                        try:
+                            await page.wait_for_url(
+                                XHS_PUBLISH_SUCCESS_URL_PATTERN,
+                                timeout=15000,
+                                wait_until="domcontentloaded",
+                            )
+                        except Exception:
+                            pass
+                        if await self._is_publish_succeeded(page):
+                            xiaohongshu_logger.success(
+                                _msg("🥳", f"{content_label}发布成功，小人开心收工")
+                            )
+                            return
+                    else:
+                        xiaohongshu_logger.info(
+                            _msg("⏳", f"{content_label}仍在上传或处理中，「{button_text}」按钮暂不可点，继续等待")
+                        )
+                else:
+                    await asyncio.sleep(2)
+                    if await self._is_publish_succeeded(page):
+                        xiaohongshu_logger.success(
+                            _msg("🥳", f"{content_label}发布成功，小人开心收工")
+                        )
+                        return
+            except Exception as exc:
+                if await self._is_publish_succeeded(page):
+                    xiaohongshu_logger.success(
+                        _msg("🥳", f"{content_label}发布成功，小人开心收工")
+                    )
+                    return
+                xiaohongshu_logger.info(_msg("🏃", f"小人正在冲刺发布{content_label}: {exc}"))
+                if self.debug:
+                    try:
+                        await page.screenshot(full_page=True)
+                    except Exception:
+                        pass
+            await asyncio.sleep(2)
+
+        raise TimeoutError(
+            f"小红书{content_label}发布等待超时（{max_wait_seconds}s），当前页面: {page.url}"
+        )
+
 
 class XiaoHongShuVideo(XiaoHongShuBaseUploader):
     def __init__(
@@ -710,23 +785,7 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
         if self.publish_strategy == XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
             await self.set_schedule_time_xiaohongshu(page, self.publish_date)
 
-        while True:
-            try:
-                if self.publish_strategy == XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED:
-                    await page.locator('button:has-text("定时发布")').click()
-                else:
-                    await page.locator('button:has-text("发布")').click()
-                await page.wait_for_url(
-                    XHS_PUBLISH_SUCCESS_URL_PATTERN,
-                    timeout=3000
-                )
-                xiaohongshu_logger.success(_msg("🥳", "视频发布成功，小人开心收工"))
-                break
-            except Exception:
-                xiaohongshu_logger.info(_msg("🏃", "小人正在冲刺发布视频"))
-                if self.debug:
-                    await page.screenshot(full_page=True)
-                await asyncio.sleep(0.5)
+        await self._submit_and_wait_success(page, "视频")
 
     async def upload(self, playwright: Playwright) -> None:
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、视频文件、封面和发布时间"))
@@ -835,23 +894,7 @@ class XiaoHongShuNote(XiaoHongShuBaseUploader):
         if self.publish_strategy == XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED and self.publish_date != 0:
             await self.set_schedule_time_xiaohongshu(page, self.publish_date)
 
-        while True:
-            try:
-                if self.publish_strategy == XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED:
-                    await page.locator('button:has-text("定时发布")').click()
-                else:
-                    await page.locator('button:has-text("发布")').click()
-                await page.wait_for_url(
-                    XHS_PUBLISH_SUCCESS_URL_PATTERN,
-                    timeout=3000
-                )
-                xiaohongshu_logger.success(_msg("🥳", "图文发布成功，小人开心收工"))
-                break
-            except Exception:
-                xiaohongshu_logger.info(_msg("🏃", "小人正在冲刺发布图文"))
-                if self.debug:
-                    await page.screenshot(full_page=True)
-                await asyncio.sleep(0.5)
+        await self._submit_and_wait_success(page, "图文")
 
     async def upload(self, playwright: Playwright) -> None:
         xiaohongshu_logger.info(_msg("🧍", "小人先检查 cookie、图片和发布时间"))
