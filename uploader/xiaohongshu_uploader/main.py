@@ -205,7 +205,9 @@ async def cookie_auth(account_file, proxy: str | None = None):
             await page.goto(
                 _build_xhs_creator_url(
                     "/publish/publish?from=homepage&target=video"
-                )
+                ),
+                timeout=120000,
+                wait_until="domcontentloaded",
             )
             await page.wait_for_timeout(3000)
 
@@ -279,7 +281,11 @@ async def xiaohongshu_cookie_gen(
         result = _build_login_result(False, "failed", "小红书登录失败", account_file)
         try:
             page = await context.new_page()
-            await page.goto(_build_xhs_creator_url("/login"))
+            await page.goto(
+                _build_xhs_creator_url("/login"),
+                timeout=120000,
+                wait_until="domcontentloaded",
+            )
             qrcode_info = await _save_xhs_qrcode(page, account_file, qrcode_callback=qrcode_callback)
             qrcode_path = Path(qrcode_info["image_path"])
             xiaohongshu_logger.info(_msg("🧍", "请扫码，小人正在耐心等待登录完成"))
@@ -648,9 +654,11 @@ class XiaoHongShuVideo(XiaoHongShuBaseUploader):
         publish_url = _build_xhs_creator_url(
             "/publish/publish?from=homepage&target=video"
         )
-        await page.goto(publish_url)
-        await page.wait_for_url(publish_url)
-        await page.locator("div[class^='upload-content'] input[class='upload-input']").set_input_files(self.file_path)
+        await page.goto(publish_url, timeout=120000, wait_until="domcontentloaded")
+        await page.wait_for_url(publish_url, timeout=60000)
+        upload_input = page.locator("div[class^='upload-content'] input[class='upload-input']").first
+        await upload_input.wait_for(state="attached", timeout=60000)
+        await upload_input.set_input_files(self.file_path)
 
         while True:
             try:
@@ -798,8 +806,8 @@ class XiaoHongShuNote(XiaoHongShuBaseUploader):
         publish_url = _build_xhs_creator_url(
             "/publish/publish?from=homepage&target=image"
         )
-        await page.goto(publish_url)
-        await page.wait_for_url(publish_url)
+        await page.goto(publish_url, timeout=120000, wait_until="domcontentloaded")
+        await page.wait_for_url(publish_url, timeout=60000)
 
         upload_input = page.locator('input[type="file"][accept*="image"]').first
         if not await upload_input.count():
