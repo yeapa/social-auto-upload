@@ -345,16 +345,19 @@ class TiktokVideo(object):
             )
         else:
             button_texts = (
+                "skip",
                 "cancel",
                 "not now",
                 "no thanks",
                 "got it",
-                "skip",
                 "dismiss",
                 "close",
+                "done",
+                "finish",
                 "ok",
                 "allow",
                 "turn on",
+                "next",
             )
 
         inspect_modal_js = """
@@ -363,7 +366,10 @@ class TiktokVideo(object):
                 '.TUXModal-overlay[data-transition-status="open"], ' +
                 '.TUXModal-overlay, ' +
                 '[data-floating-ui-portal] [role="dialog"], ' +
-                'div.common-modal-confirm-modal'
+                'div.common-modal-confirm-modal, ' +
+                '.react-joyride__overlay, ' +
+                '#react-joyride-portal [role="alertdialog"], ' +
+                '.react-joyride__tooltip'
             )).filter((el) => {
                 const style = window.getComputedStyle(el);
                 if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
@@ -375,7 +381,10 @@ class TiktokVideo(object):
             if (!overlays.length) return null;
 
             const targetOverlay = overlays[overlays.length - 1];
-            const root = targetOverlay.closest('[data-floating-ui-portal]') || targetOverlay.parentElement || targetOverlay;
+            const root =
+                targetOverlay.closest('[data-floating-ui-portal], #react-joyride-portal') ||
+                targetOverlay.parentElement ||
+                targetOverlay;
 
             const candidates = Array.from(root.querySelectorAll(
                 'button, [role="button"], .TUXButton, .TUXButton-content, a'
@@ -397,6 +406,7 @@ class TiktokVideo(object):
                 buttons.push({
                     label,
                     aria: (el.getAttribute('aria-label') || '').trim(),
+                    action: (el.getAttribute('data-action') || '').trim(),
                     x: r.left + r.width / 2,
                     y: r.top + r.height / 2,
                 });
@@ -407,7 +417,7 @@ class TiktokVideo(object):
         }
         """
 
-        for _ in range(5):
+        for _ in range(10):
             try:
                 modal_info = await page.evaluate(inspect_modal_js)
             except Exception:
@@ -423,14 +433,25 @@ class TiktokVideo(object):
             )
 
             chosen = None
-            # 1) Exact case-insensitive label match
-            for target in button_texts:
-                for btn in buttons:
-                    if btn["label"].lower() == target:
-                        chosen = btn
+            # 0) React Joyride skip/close buttons when not confirming publish
+            if not prefer_confirm:
+                for action_name in ("skip", "close"):
+                    for btn in buttons:
+                        if btn.get("action", "").lower() == action_name:
+                            chosen = btn
+                            break
+                    if chosen:
                         break
-                if chosen:
-                    break
+
+            # 1) Exact case-insensitive label match
+            if not chosen:
+                for target in button_texts:
+                    for btn in buttons:
+                        if btn["label"].lower() == target:
+                            chosen = btn
+                            break
+                    if chosen:
+                        break
 
             # 2) Substring label match
             if not chosen:
@@ -455,7 +476,7 @@ class TiktokVideo(object):
 
             if chosen:
                 tiktok_logger.info(
-                    f"  [-] Dismissing TikTok modal via '{chosen['label'] or chosen['aria']}' "
+                    f"  [-] Dismissing TikTok modal via '{chosen['label'] or chosen['aria'] or chosen.get('action')}' "
                     f"at ({chosen['x']:.0f}, {chosen['y']:.0f})"
                 )
                 await page.mouse.click(chosen["x"], chosen["y"])
