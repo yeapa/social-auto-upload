@@ -357,113 +357,117 @@ class TiktokVideo(object):
                 "turn on",
             )
 
-        overlay_selector = (
-            '.TUXModal-overlay[data-transition-status="open"]:visible, '
-            '.TUXModal-overlay:visible, '
-            '[data-floating-ui-portal] [role="dialog"]:visible, '
-            'div.common-modal-confirm-modal:visible'
-        )
-        portal_selector = (
-            '[data-floating-ui-portal]:has(.TUXModal-overlay:visible), '
-            '[data-floating-ui-portal]:has([role="dialog"]:visible), '
-            'div.common-modal-confirm-modal:visible'
-        )
+        inspect_modal_js = """
+        () => {
+            const overlays = Array.from(document.querySelectorAll(
+                '.TUXModal-overlay[data-transition-status="open"], ' +
+                '.TUXModal-overlay, ' +
+                '[data-floating-ui-portal] [role="dialog"], ' +
+                'div.common-modal-confirm-modal'
+            )).filter((el) => {
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') === 0) {
+                    return false;
+                }
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            });
+            if (!overlays.length) return null;
+
+            const targetOverlay = overlays[overlays.length - 1];
+            const root = targetOverlay.closest('[data-floating-ui-portal]') || targetOverlay.parentElement || targetOverlay;
+
+            const candidates = Array.from(root.querySelectorAll(
+                'button, [role="button"], .TUXButton, .TUXButton-content, a'
+            )).filter((el) => {
+                const style = window.getComputedStyle(el);
+                if (style.display === 'none' || style.visibility === 'hidden') return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            });
+
+            const buttons = [];
+            for (const el of candidates) {
+                const parentBtn = el.parentElement && el.parentElement.closest('button, [role="button"], .TUXButton');
+                if (parentBtn && root.contains(parentBtn) && candidates.includes(parentBtn)) continue;
+                const r = el.getBoundingClientRect();
+                const label = (el.innerText || el.textContent || el.getAttribute('aria-label') || '')
+                    .replace(/\\s+/g, ' ')
+                    .trim();
+                buttons.push({
+                    label,
+                    aria: (el.getAttribute('aria-label') || '').trim(),
+                    x: r.left + r.width / 2,
+                    y: r.top + r.height / 2,
+                });
+            }
+
+            const textSnippet = (root.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 200);
+            return { textSnippet, buttons };
+        }
+        """
 
         for _ in range(5):
-            overlay = page.locator(overlay_selector)
             try:
-                if await overlay.count() == 0:
-                    break
+                modal_info = await page.evaluate(inspect_modal_js)
             except Exception:
                 break
 
-            # Note: [data-floating-ui-portal] wrapper has 0x0 size when children are position:fixed,
-            # so never gate on portal.is_visible().
-            portal = page.locator(portal_selector)
-            scope = portal.last if await portal.count() > 0 else overlay.last
-
-            buttons = scope.locator('button:visible, [role="button"]:visible, .TUXButton:visible')
-            btn_count = await buttons.count()
-            btn_entries = []
-            for idx in range(btn_count):
-                btn = buttons.nth(idx)
-                try:
-                    label = " ".join((await btn.inner_text(timeout=2000)).split())
-                except Exception:
-                    label = ""
-                btn_entries.append((btn, label))
-
-            tiktok_logger.info(
-                f"  [-] Detected TikTok modal with buttons: {[label for _, label in btn_entries]}"
-            )
-
-            clicked = False
-            # 1) Exact case-insensitive match first, then substring match
-            for target in button_texts:
-                for btn, label in btn_entries:
-                    if label.lower() == target:
-                        try:
-                            tiktok_logger.info(f"  [-] Dismissing TikTok modal via '{label}'")
-                            await btn.click(timeout=5000)
-                            clicked = True
-                            break
-                        except Exception:
-                            continue
-                if clicked:
-                    break
-
-            if not clicked:
-                for target in button_texts:
-                    for btn, label in btn_entries:
-                        if target in label.lower():
-                            try:
-                                tiktok_logger.info(f"  [-] Dismissing TikTok modal via '{label}'")
-                                await btn.click(timeout=5000)
-                                clicked = True
-                                break
-                            except Exception:
-                                continue
-                    if clicked:
-                        break
-
-            # 2) Close icon button fallback
-            if not clicked:
-                close_btn = scope.locator(
-                    'button[aria-label*="close" i]:visible, [data-e2e*="close"]:visible'
-                ).first
-                try:
-                    if await close_btn.count() > 0:
-                        tiktok_logger.info("  [-] Dismissing TikTok modal via Close icon")
-                        await close_btn.click(timeout=5000)
-                        clicked = True
-                except Exception:
-                    pass
-
-            # 3) Escape key fallback, then first visible button if still open
-            if not clicked:
-                try:
-                    tiktok_logger.info("  [-] Dismissing TikTok modal via Escape")
-                    await page.keyboard.press("Escape")
-                    await page.wait_for_timeout(500)
-                    if await page.locator(overlay_selector).count() == 0:
-                        clicked = True
-                except Exception:
-                    pass
-
-            if not clicked and btn_entries:
-                fallback_btn, fallback_label = btn_entries[0]
-                try:
-                    tiktok_logger.info(
-                        f"  [-] Dismissing TikTok modal via fallback button '{fallback_label}'"
-                    )
-                    await fallback_btn.click(timeout=5000)
-                    clicked = True
-                except Exception:
-                    break
-
-            if not clicked:
+            if not modal_info:
                 break
 
+            buttons = modal_info.get("buttons") or []
+            text_snippet = modal_info.get("textSnippet") or ""
+            tiktok_logger.info(
+                f"  [-] Detected TikTok modal: {text_snippet!r} | buttons={[b['label'] for b in buttons]}"
+            )
+
+            chosen = None
+            # 1) Exact case-insensitive label match
+            for target in button_texts:
+                for btn in buttons:
+                    if btn["label"].lower() == target:
+                        chosen = btn
+                        break
+                if chosen:
+                    break
+
+            # 2) Substring label match
+            if not chosen:
+                for target in button_texts:
+                    for btn in buttons:
+                        if target in btn["label"].lower():
+                            chosen = btn
+                            break
+                    if chosen:
+                        break
+
+            # 3) Close icon aria-label match
+            if not chosen:
+                for btn in buttons:
+                    if "close" in btn["aria"].lower():
+                        chosen = btn
+                        break
+
+            # 4) Fallback to first visible button in modal
+            if not chosen and buttons:
+                chosen = buttons[0]
+
+            if chosen:
+                tiktok_logger.info(
+                    f"  [-] Dismissing TikTok modal via '{chosen['label'] or chosen['aria']}' "
+                    f"at ({chosen['x']:.0f}, {chosen['y']:.0f})"
+                )
+                await page.mouse.click(chosen["x"], chosen["y"])
+                dismissed_any = True
+                await page.wait_for_timeout(800)
+                continue
+
+            tiktok_logger.info("  [-] Dismissing TikTok modal via Escape")
+            try:
+                await page.keyboard.press("Escape")
+            except Exception:
+                break
             dismissed_any = True
             await page.wait_for_timeout(800)
 
