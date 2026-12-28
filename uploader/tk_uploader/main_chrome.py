@@ -334,69 +334,135 @@ class TiktokVideo(object):
         dismissed_any = False
         if prefer_confirm:
             button_texts = (
-                "Post now",
-                "Continue to post",
-                "Continue",
-                "Confirm",
-                "Post",
-                "Allow",
-                "Got it",
-                "OK",
+                "post now",
+                "continue to post",
+                "continue",
+                "confirm",
+                "post",
+                "allow",
+                "got it",
+                "ok",
             )
         else:
             button_texts = (
-                "Cancel",
-                "Not now",
-                "Got it",
-                "Skip",
-                "Dismiss",
-                "Close",
-                "OK",
-                "Allow",
-                "Turn on",
+                "cancel",
+                "not now",
+                "no thanks",
+                "got it",
+                "skip",
+                "dismiss",
+                "close",
+                "ok",
+                "allow",
+                "turn on",
             )
 
+        overlay_selector = (
+            '.TUXModal-overlay[data-transition-status="open"]:visible, '
+            '.TUXModal-overlay:visible, '
+            '[data-floating-ui-portal] [role="dialog"]:visible, '
+            'div.common-modal-confirm-modal:visible'
+        )
+        portal_selector = (
+            '[data-floating-ui-portal]:has(.TUXModal-overlay:visible), '
+            '[data-floating-ui-portal]:has([role="dialog"]:visible), '
+            'div.common-modal-confirm-modal:visible'
+        )
+
         for _ in range(5):
-            portal = page.locator(
-                '[data-floating-ui-portal]:has(.TUXModal-overlay[data-transition-status="open"]), '
-                '[data-floating-ui-portal]:has([role="dialog"]), '
-                'div.common-modal-confirm-modal'
-            ).first
+            overlay = page.locator(overlay_selector)
             try:
-                if await portal.count() == 0 or not await portal.is_visible():
+                if await overlay.count() == 0:
                     break
             except Exception:
                 break
 
-            clicked = False
-            for text in button_texts:
-                btn = portal.locator(f'button:has-text("{text}")').first
+            # Note: [data-floating-ui-portal] wrapper has 0x0 size when children are position:fixed,
+            # so never gate on portal.is_visible().
+            portal = page.locator(portal_selector)
+            scope = portal.last if await portal.count() > 0 else overlay.last
+
+            buttons = scope.locator('button:visible, [role="button"]:visible, .TUXButton:visible')
+            btn_count = await buttons.count()
+            btn_entries = []
+            for idx in range(btn_count):
+                btn = buttons.nth(idx)
                 try:
-                    if await btn.count() > 0 and await btn.is_visible():
-                        tiktok_logger.info(f"  [-] Dismissing TikTok modal via '{text}'")
-                        await btn.click(timeout=5000)
-                        clicked = True
-                        break
+                    label = " ".join((await btn.inner_text(timeout=2000)).split())
                 except Exception:
-                    continue
+                    label = ""
+                btn_entries.append((btn, label))
+
+            tiktok_logger.info(
+                f"  [-] Detected TikTok modal with buttons: {[label for _, label in btn_entries]}"
+            )
+
+            clicked = False
+            # 1) Exact case-insensitive match first, then substring match
+            for target in button_texts:
+                for btn, label in btn_entries:
+                    if label.lower() == target:
+                        try:
+                            tiktok_logger.info(f"  [-] Dismissing TikTok modal via '{label}'")
+                            await btn.click(timeout=5000)
+                            clicked = True
+                            break
+                        except Exception:
+                            continue
+                if clicked:
+                    break
 
             if not clicked:
-                close_btn = portal.locator('button[aria-label="Close"], [data-e2e*="close"]').first
+                for target in button_texts:
+                    for btn, label in btn_entries:
+                        if target in label.lower():
+                            try:
+                                tiktok_logger.info(f"  [-] Dismissing TikTok modal via '{label}'")
+                                await btn.click(timeout=5000)
+                                clicked = True
+                                break
+                            except Exception:
+                                continue
+                    if clicked:
+                        break
+
+            # 2) Close icon button fallback
+            if not clicked:
+                close_btn = scope.locator(
+                    'button[aria-label*="close" i]:visible, [data-e2e*="close"]:visible'
+                ).first
                 try:
-                    if await close_btn.count() > 0 and await close_btn.is_visible():
-                        tiktok_logger.info("  [-] Dismissing TikTok modal via Close button")
+                    if await close_btn.count() > 0:
+                        tiktok_logger.info("  [-] Dismissing TikTok modal via Close icon")
                         await close_btn.click(timeout=5000)
                         clicked = True
                 except Exception:
                     pass
 
+            # 3) Escape key fallback, then first visible button if still open
             if not clicked:
                 try:
                     tiktok_logger.info("  [-] Dismissing TikTok modal via Escape")
                     await page.keyboard.press("Escape")
+                    await page.wait_for_timeout(500)
+                    if await page.locator(overlay_selector).count() == 0:
+                        clicked = True
+                except Exception:
+                    pass
+
+            if not clicked and btn_entries:
+                fallback_btn, fallback_label = btn_entries[0]
+                try:
+                    tiktok_logger.info(
+                        f"  [-] Dismissing TikTok modal via fallback button '{fallback_label}'"
+                    )
+                    await fallback_btn.click(timeout=5000)
                     clicked = True
                 except Exception:
                     break
+
+            if not clicked:
+                break
 
             dismissed_any = True
             await page.wait_for_timeout(800)
