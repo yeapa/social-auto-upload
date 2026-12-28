@@ -68,8 +68,24 @@ async def cookie_auth(account_file, proxy: str | None = None):
             # 创建一个新的页面
             page = await context.new_page()
             # 访问指定的 URL
-            await page.goto("https://www.tiktok.com/tiktokstudio/upload?lang=en")
-            await page.wait_for_load_state('networkidle')
+            await page.goto(
+                "https://www.tiktok.com/tiktokstudio/upload?lang=en",
+                timeout=120000,
+                wait_until="domcontentloaded",
+            )
+            upload_ready_selector = (
+                'iframe[data-tt="Upload_index_iframe"], '
+                'div.upload-container, '
+                'input[type="file"], '
+                'button:has-text("Select video")'
+            )
+            for _ in range(20):
+                if "/login" in page.url.lower():
+                    tiktok_logger.error("[+] cookie expired")
+                    return False
+                if await page.locator(upload_ready_selector).count() > 0:
+                    break
+                await page.wait_for_timeout(1000)
             if "/login" in page.url.lower():
                 tiktok_logger.error("[+] cookie expired")
                 return False
@@ -144,7 +160,11 @@ async def get_tiktok_cookie(account_file, headless: bool = False, proxy: str | N
             context = await set_init_script(context)
             # Pause the page, and start recording manually.
             page = await context.new_page()
-            await page.goto("https://www.tiktok.com/login?lang=en")
+            await page.goto(
+                "https://www.tiktok.com/login?lang=en",
+                timeout=120000,
+                wait_until="domcontentloaded",
+            )
             await page.pause()
             # 点击调试器的继续，保存cookie
             await context.storage_state(path=account_file)
@@ -253,10 +273,14 @@ class TiktokVideo(object):
 
         # change language to eng first
         await self.change_language(page)
-        await page.goto("https://www.tiktok.com/tiktokstudio/upload")
+        await page.goto(
+            "https://www.tiktok.com/tiktokstudio/upload",
+            timeout=120000,
+            wait_until="domcontentloaded",
+        )
         tiktok_logger.info(f'[+]Uploading-------{self.title}.mp4')
 
-        await page.wait_for_url("https://www.tiktok.com/tiktokstudio/upload", timeout=10000)
+        await page.wait_for_url("**/tiktokstudio/upload**", timeout=30000)
 
         try:
             await page.wait_for_selector('iframe[data-tt="Upload_index_iframe"], div.upload-container', timeout=10000)
@@ -341,8 +365,7 @@ class TiktokVideo(object):
 
     async def change_language(self, page):
         # set the language to english
-        await page.goto("https://www.tiktok.com")
-        await page.wait_for_load_state('domcontentloaded')
+        await page.goto("https://www.tiktok.com", timeout=120000, wait_until="domcontentloaded")
         await page.wait_for_selector('[data-e2e="nav-more-menu"]')
         # 已经设置为英文, 省略这个步骤
         if await page.locator('[data-e2e="nav-more-menu"]').text_content() == "More":
