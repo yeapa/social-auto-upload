@@ -283,12 +283,16 @@ class TiktokVideo(object):
         await page.wait_for_url("**/tiktokstudio/upload**", timeout=30000)
 
         try:
-            await page.wait_for_selector('iframe[data-tt="Upload_index_iframe"], div.upload-container', timeout=10000)
-            tiktok_logger.info("Either iframe or div appeared.")
-        except Exception as e:
-            tiktok_logger.error("Neither iframe nor div appeared within the timeout.")
+            await page.wait_for_selector(
+                'iframe[data-tt="Upload_index_iframe"], div.upload-container, button:has-text("Select video")',
+                timeout=20000,
+            )
+            tiktok_logger.info("Upload container appeared.")
+        except Exception:
+            tiktok_logger.warning("Upload container selector not matched within timeout, continuing.")
 
         await self.choose_base_locator(page)
+        await self.dismiss_modals(page)
 
         upload_button = self.locator_base.locator(
             'button:has-text("Select video"):visible')
@@ -299,6 +303,8 @@ class TiktokVideo(object):
         file_chooser = await fc_info.value
         await file_chooser.set_files(self.file_path)
 
+        await page.wait_for_timeout(1500)
+        await self.dismiss_modals(page)
         await self.add_title_tags(page)
         # detect upload status
         await self.detect_upload_status(page)
@@ -310,7 +316,11 @@ class TiktokVideo(object):
             await self.set_schedule_time(page, self.publish_date)
 
         await self.click_publish(page)
-        tiktok_logger.success(f"video_id: {await self.get_last_video_id(page)}")
+        try:
+            video_id = await self.get_last_video_id(page)
+            tiktok_logger.success(f"video_id: {video_id}")
+        except Exception as exc:
+            tiktok_logger.warning(f"  [-] Published but could not read last video_id: {exc}")
 
         await context.storage_state(path=f"{self.account_file}")  # save cookie
         tiktok_logger.info('  [-] update cookie！')
@@ -319,10 +329,92 @@ class TiktokVideo(object):
         await context.close()
         await browser.close()
 
-    async def add_title_tags(self, page):
+    async def dismiss_modals(self, page, *, prefer_confirm: bool = False) -> bool:
+        """Dismiss TikTok Studio floating modals (e.g. automatic content check prompt)."""
+        dismissed_any = False
+        if prefer_confirm:
+            button_texts = (
+                "Post now",
+                "Continue to post",
+                "Continue",
+                "Confirm",
+                "Post",
+                "Allow",
+                "Got it",
+                "OK",
+            )
+        else:
+            button_texts = (
+                "Cancel",
+                "Not now",
+                "Got it",
+                "Skip",
+                "Dismiss",
+                "Close",
+                "OK",
+                "Allow",
+                "Turn on",
+            )
 
+        for _ in range(5):
+            portal = page.locator(
+                '[data-floating-ui-portal]:has(.TUXModal-overlay[data-transition-status="open"]), '
+                '[data-floating-ui-portal]:has([role="dialog"]), '
+                'div.common-modal-confirm-modal'
+            ).first
+            try:
+                if await portal.count() == 0 or not await portal.is_visible():
+                    break
+            except Exception:
+                break
+
+            clicked = False
+            for text in button_texts:
+                btn = portal.locator(f'button:has-text("{text}")').first
+                try:
+                    if await btn.count() > 0 and await btn.is_visible():
+                        tiktok_logger.info(f"  [-] Dismissing TikTok modal via '{text}'")
+                        await btn.click(timeout=5000)
+                        clicked = True
+                        break
+                except Exception:
+                    continue
+
+            if not clicked:
+                close_btn = portal.locator('button[aria-label="Close"], [data-e2e*="close"]').first
+                try:
+                    if await close_btn.count() > 0 and await close_btn.is_visible():
+                        tiktok_logger.info("  [-] Dismissing TikTok modal via Close button")
+                        await close_btn.click(timeout=5000)
+                        clicked = True
+                except Exception:
+                    pass
+
+            if not clicked:
+                try:
+                    tiktok_logger.info("  [-] Dismissing TikTok modal via Escape")
+                    await page.keyboard.press("Escape")
+                    clicked = True
+                except Exception:
+                    break
+
+            dismissed_any = True
+            await page.wait_for_timeout(800)
+
+        return dismissed_any
+
+    async def add_title_tags(self, page):
         editor_locator = self.locator_base.locator('div.public-DraftEditor-content')
-        await editor_locator.click()
+        await editor_locator.wait_for(state="visible", timeout=30000)
+        for attempt in range(3):
+            await self.dismiss_modals(page)
+            try:
+                await editor_locator.click(timeout=10000)
+                break
+            except Exception:
+                if attempt == 2:
+                    raise
+                await page.wait_for_timeout(1000)
 
         await page.keyboard.press("End")
 
@@ -375,24 +467,42 @@ class TiktokVideo(object):
         await page.locator('[data-e2e="language-select"]').click()
         await page.locator('#creator-tools-selection-menu-header >> text=English (US)').click()
 
-    async def click_publish(self, page):
-        success_flag_div = 'div.common-modal-confirm-modal'
-        while True:
-            try:
-                publish_button = self.locator_base.locator('div.button-group button').nth(0)
-                if await publish_button.count():
-                    await publish_button.click()
+    async def _get_post_button(self):
+        for selector in (
+            'button[data-e2e="post_video_button"]',
+            'div.button-group button:has-text("Post")',
+            'button:has-text("Post")',
+            'div.button-group button',
+        ):
+            locator = self.locator_base.locator(selector).first
+            if await locator.count():
+                return locator
+        return self.locator_base.locator('div.button-group button').nth(0)
 
-                await page.wait_for_url("https://www.tiktok.com/tiktokstudio/content",  timeout=3000)
+    async def click_publish(self, page):
+        for _ in range(60):
+            try:
+                await self.dismiss_modals(page, prefer_confirm=True)
+                publish_button = await self._get_post_button()
+                if await publish_button.count() and await publish_button.is_visible():
+                    await publish_button.click(timeout=5000)
+
+                await page.wait_for_timeout(1000)
+                await self.dismiss_modals(page, prefer_confirm=True)
+
+                await page.wait_for_url("**/tiktokstudio/content**", timeout=3000)
                 tiktok_logger.success("  [-] video published success")
-                break
+                return
             except Exception as e:
-                tiktok_logger.exception(f"  [-] Exception: {e}")
-                tiktok_logger.info("  [-] video publishing")
-                await asyncio.sleep(0.5)
+                if "/tiktokstudio/content" in page.url:
+                    tiktok_logger.success("  [-] video published success")
+                    return
+                tiktok_logger.info(f"  [-] video publishing ({e})")
+                await asyncio.sleep(1)
+        raise RuntimeError("TikTok publish timed out waiting for redirect to tiktokstudio/content")
 
     async def get_last_video_id(self, page):
-        await page.wait_for_selector('div[data-tt="components_PostTable_Container"]')
+        await page.wait_for_selector('div[data-tt="components_PostTable_Container"]', timeout=15000)
         video_list_locator = self.locator_base.locator('div[data-tt="components_PostTable_Container"] div[data-tt="components_PostInfoCell_Container"] a')
         if await video_list_locator.count():
             first_video_obj = await video_list_locator.nth(0).get_attribute('href')
@@ -403,9 +513,12 @@ class TiktokVideo(object):
     async def detect_upload_status(self, page):
         while True:
             try:
-                # if await self.locator_base.locator('div.btn-post > button').get_attribute("disabled") is None:
-                if await self.locator_base.locator(
-                        'div.button-group > button >> text=Post').get_attribute("disabled") is None:
+                await self.dismiss_modals(page)
+                post_btn = await self._get_post_button()
+                disabled = await post_btn.get_attribute("disabled")
+                aria_disabled = await post_btn.get_attribute("aria-disabled")
+                data_loading = await post_btn.get_attribute("data-loading")
+                if disabled is None and aria_disabled != "true" and data_loading != "true":
                     tiktok_logger.info("  [-]video uploaded.")
                     break
                 else:
@@ -415,7 +528,7 @@ class TiktokVideo(object):
                             'button[aria-label="Select file"]').count():
                         tiktok_logger.info("  [-] found some error while uploading now retry...")
                         await self.handle_upload_error(page)
-            except:
+            except Exception:
                 tiktok_logger.info("  [-] video uploading...")
                 await asyncio.sleep(2)
 
