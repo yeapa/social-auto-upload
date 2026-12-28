@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -557,27 +558,52 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
             pass
         return False
 
+    async def _find_publish_button(self, page: Page, button_text: str):
+        exact = page.locator("button").filter(
+            has_text=re.compile(rf"^\s*{re.escape(button_text)}\s*$")
+        )
+        if await exact.count():
+            return exact.last
+        return page.locator(f'button:has-text("{button_text}")').last
+
+    async def _read_upload_status_hint(self, page: Page) -> str:
+        try:
+            hint = await page.evaluate(
+                """() => {
+                    const text = (document.body && document.body.innerText) || '';
+                    const lines = text.split(/\\n+/).map(s => s.trim()).filter(Boolean);
+                    const matched = lines.filter(l => /\\d+%|上传中|上传失败|转码|解析中|处理中|检测中|请先上传/.test(l));
+                    return matched.slice(0, 3).join(' | ');
+                }"""
+            )
+            return str(hint or "").strip()
+        except Exception:
+            return ""
+
     async def _submit_and_wait_success(
         self,
         page: Page,
         content_label: str,
-        max_wait_seconds: int = 300,
+        max_wait_seconds: int = 900,
     ) -> None:
         button_text = (
             "定时发布"
             if self.publish_strategy == XIAOHONGSHU_PUBLISH_STRATEGY_SCHEDULED
             else "发布"
         )
-        deadline = asyncio.get_running_loop().time() + max_wait_seconds
-        while asyncio.get_running_loop().time() < deadline:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + max_wait_seconds
+        last_wait_log = 0.0
+        while loop.time() < deadline:
             if await self._is_publish_succeeded(page):
                 xiaohongshu_logger.success(_msg("🥳", f"{content_label}发布成功，小人开心收工"))
                 return
 
             try:
-                publish_btn = page.locator(f'button:has-text("{button_text}")').first
+                publish_btn = await self._find_publish_button(page, button_text)
                 if await publish_btn.count() and await publish_btn.is_visible():
                     if await publish_btn.is_enabled():
+                        xiaohongshu_logger.info(_msg("🚀", f"点击「{button_text}」按钮提交{content_label}"))
                         await publish_btn.click(timeout=10000)
                         try:
                             await page.wait_for_url(
@@ -593,9 +619,15 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
                             )
                             return
                     else:
-                        xiaohongshu_logger.info(
-                            _msg("⏳", f"{content_label}仍在上传或处理中，「{button_text}」按钮暂不可点，继续等待")
-                        )
+                        now = loop.time()
+                        if now - last_wait_log >= 10:
+                            last_wait_log = now
+                            hint = await self._read_upload_status_hint(page)
+                            btn_label = (await publish_btn.inner_text()).strip()
+                            suffix = f"（状态: {hint}）" if hint else ""
+                            xiaohongshu_logger.info(
+                                _msg("⏳", f"{content_label}仍在上传或处理中，「{btn_label}」按钮暂不可点，继续等待{suffix}")
+                            )
                 else:
                     await asyncio.sleep(2)
                     if await self._is_publish_succeeded(page):
