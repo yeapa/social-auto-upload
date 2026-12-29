@@ -54,9 +54,14 @@ async def _open_facebook_page(playwright: Playwright, account_file: Path, *, pro
         "headless": headless,
         "proxy": _proxy_options(proxy),
     }
+    if not headless:
+        launch_options["args"] = ["--start-maximized", "--window-size=1440,960"]
     browser = await playwright.chromium.launch(**launch_options)
     try:
-        context = await browser.new_context(storage_state=str(account_file))
+        context = await browser.new_context(
+            storage_state=str(account_file),
+            no_viewport=not headless,
+        )
         page = await context.new_page()
         page.set_default_timeout(30_000)
         await page.goto(FACEBOOK_HOME_URL, wait_until="domcontentloaded", timeout=90_000)
@@ -114,12 +119,18 @@ async def facebook_setup(
         return result if return_detail else False
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(
-            channel="chrome", headless=headless, proxy=_proxy_options(proxy)
-        )
+        launch_options = {
+            "channel": "chrome",
+            "headless": headless,
+            "proxy": _proxy_options(proxy),
+        }
+        if not headless:
+            launch_options["args"] = ["--start-maximized", "--window-size=1440,960"]
+        browser = await playwright.chromium.launch(**launch_options)
         try:
             context = await browser.new_context(
-                storage_state=str(account_file) if account_file.is_file() else None
+                storage_state=str(account_file) if account_file.is_file() else None,
+                no_viewport=not headless,
             )
             page = await context.new_page()
             page.set_default_timeout(30_000)

@@ -41,11 +41,19 @@ async def _open_business_page(
     proxy: str | None,
     headless: bool,
 ):
-    browser = await playwright.chromium.launch(
-        channel="chrome", headless=headless, proxy=_proxy_options(proxy)
-    )
+    launch_options = {
+        "channel": "chrome",
+        "headless": headless,
+        "proxy": _proxy_options(proxy),
+    }
+    if not headless:
+        launch_options["args"] = ["--start-maximized", "--window-size=1440,960"]
+    browser = await playwright.chromium.launch(**launch_options)
     try:
-        context = await browser.new_context(storage_state=str(account_file))
+        context = await browser.new_context(
+            storage_state=str(account_file),
+            no_viewport=not headless,
+        )
         page = await context.new_page()
         page.set_default_timeout(30_000)
         await page.goto(META_BUSINESS_URL, wait_until="domcontentloaded", timeout=120_000)
@@ -110,13 +118,21 @@ async def meta_setup(
         return result if return_detail else False
 
     async with async_playwright() as playwright:
-        browser = await playwright.chromium.launch(
-            channel="chrome", headless=headless, proxy=_proxy_options(proxy)
-        )
+        launch_options = {
+            "channel": "chrome",
+            "headless": headless,
+            "proxy": _proxy_options(proxy),
+        }
+        if not headless:
+            launch_options["args"] = ["--start-maximized", "--window-size=1440,960"]
+        browser = await playwright.chromium.launch(**launch_options)
         try:
             # 已有 Facebook 登录态可作为 Business Suite 的初始 Cookie，避免重复登录。
             source = account_file
-            context = await browser.new_context(storage_state=str(source) if source.is_file() else None)
+            context = await browser.new_context(
+                storage_state=str(source) if source.is_file() else None,
+                no_viewport=not headless,
+            )
             page = await context.new_page()
             page.set_default_timeout(30_000)
             await page.goto(META_BUSINESS_URL, wait_until="domcontentloaded", timeout=120_000)
