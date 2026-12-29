@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -28,10 +29,15 @@ KUAISHOU_LOGIN_URL = "https://passport.kuaishou.com/pc/account/login/?sid=kuaish
 KUAISHOU_UPLOAD_URL_PATTERN = "**/article/publish/video**"
 KUAISHOU_MANAGE_URL_PATTERN = "**/article/manage/video?status=2&from=publish**"
 KUAISHOU_COOKIE_INVALID_SELECTOR = "div.names div.container div.name:text('机构服务')"
+KUAISHOU_UPLOAD_BUTTON_SELECTOR = "button[class^='_upload-btn']"
 KUAISHOU_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 KUAISHOU_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
 KUAISHOU_UPLOAD_TIMEOUT_SECONDS = 480
 KUAISHOU_PUBLISH_ATTEMPTS = 3
+KUAISHOU_PAGE_GOTO_TIMEOUT_MS = 60000
+KUAISHOU_LOGIN_REDIRECT_TIMEOUT_MS = 60000
+KUAISHOU_COOKIE_AUTH_TIMEOUT_MS = 45000
+KUAISHOU_POST_LOGIN_SETTLE_TIMEOUT_MS = 10000
 
 
 def _proxy_options(proxy: str | None) -> dict[str, str] | None:
@@ -62,20 +68,26 @@ def _msg(emoji: str, text: str) -> str:
 
 
 async def _dump_page_debug(page, tag: str) -> str:
-    """出错时保存整页截图 + 当前 HTML，返回保存目录，便于对照新 DOM 修选择器。"""
-    import time
+    """出错时保存整页截图 + 当前 HTML，返回截图路径（若截图失败则返回保存目录），便于排查。"""
     base = Path("ks_debug")
     base.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
+    screenshot_path = base / f"{tag}_{ts}.png"
+    saved_screenshot = False
     try:
-        await page.screenshot(path=str(base / f"{tag}_{ts}.png"), full_page=True)
+        await page.screenshot(path=str(screenshot_path), full_page=True, timeout=15000)
+        saved_screenshot = True
     except Exception:
-        pass
+        try:
+            await page.screenshot(path=str(screenshot_path), full_page=False, timeout=10000)
+            saved_screenshot = True
+        except Exception:
+            pass
     try:
         (base / f"{tag}_{ts}.html").write_text(await page.content(), encoding="utf-8")
     except Exception:
         pass
-    return str(base.resolve())
+    return str(screenshot_path.resolve()) if saved_screenshot else str(base.resolve())
 
 
 async def _focus_desc_editor(page) -> None:
@@ -244,43 +256,136 @@ async def _is_ks_login_page_gone(page: Page) -> bool:
         return True
 
 
-async def cookie_auth(account_file, proxy: str | None = None):
+def _is_ks_upload_url(url: str) -> bool:
+    return (url or "").startswith(KUAISHOU_UPLOAD_URL)
+
+
+async def _check_ks_cookie_page(
+    page: Page,
+    timeout_ms: int = KUAISHOU_COOKIE_AUTH_TIMEOUT_MS,
+    poll_interval_ms: int = 1000,
+) -> tuple[bool, str]:
+    """轮询判断当前页面是否已进入有效的快手发布页，避免慢代理下过早超时。"""
+    deadline = time.monotonic() + max(timeout_ms, 100) / 1000.0
+    sleep_seconds = max(poll_interval_ms, 100) / 1000.0
+    invalid_candidate_reason: str | None = None
+
+    while True:
+        current_url = page.url or ""
+        if "passport.kuaishou.com" in current_url:
+            return False, "cookie 已失效（跳到登录页）"
+
+        try:
+            upload_btn = page.locator(KUAISHOU_UPLOAD_BUTTON_SELECTOR).first
+            if await upload_btn.count() > 0 and await upload_btn.is_visible():
+                return True, "cookie 有效"
+
+            detected_invalid: str | None = None
+            login_btn = page.get_by_text("立即登录").first
+            if await login_btn.count() > 0 and await login_btn.is_visible():
+                detected_invalid = "cookie 已失效（介绍页）"
+            else:
+                invalid_el = page.locator(KUAISHOU_COOKIE_INVALID_SELECTOR).first
+                if await invalid_el.count() > 0 and await invalid_el.is_visible():
+                    detected_invalid = "cookie 已失效（机构服务页）"
+
+            if detected_invalid is not None:
+                # 连续两次轮询均命中未登录元素再判定失效，避免前端水合瞬态误判
+                if invalid_candidate_reason == detected_invalid:
+                    return False, detected_invalid
+                invalid_candidate_reason = detected_invalid
+            else:
+                invalid_candidate_reason = None
+        except Exception:
+            # 页面跳转期间可能触发 Execution context was destroyed，下轮重试
+            invalid_candidate_reason = None
+
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if invalid_candidate_reason is not None:
+                return False, invalid_candidate_reason
+            timeout_sec = timeout_ms / 1000.0
+            return False, f"无法确认 cookie 有效性（等待 {timeout_sec:g}s 超时），按失效处理"
+
+        await asyncio.sleep(min(sleep_seconds, max(0.05, remaining)))
+
+
+async def _wait_for_ks_upload_page_ready(
+    page: Page,
+    redirect_timeout_ms: int = KUAISHOU_LOGIN_REDIRECT_TIMEOUT_MS,
+    ready_timeout_ms: int = KUAISHOU_COOKIE_AUTH_TIMEOUT_MS,
+    settle_timeout_ms: int = KUAISHOU_POST_LOGIN_SETTLE_TIMEOUT_MS,
+) -> tuple[bool, str]:
+    """扫码后等待真正跳转到 cp.kuaishou.com/article/publish/video 且页面稳定。"""
+    if not _is_ks_upload_url(page.url):
+        kuaishou_logger.info(
+            _msg("⏳", f"检测到登录页状态变化，等待跳转到发布页（当前 URL: {page.url}）")
+        )
+        try:
+            await page.wait_for_url(
+                _is_ks_upload_url,
+                timeout=redirect_timeout_ms,
+                wait_until="domcontentloaded",
+            )
+        except Exception as exc:
+            return False, f"等待跳转到快手发布页超时: {exc}"
+
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=ready_timeout_ms)
+    except Exception:
+        pass
+
+    is_valid, reason = await _check_ks_cookie_page(page, timeout_ms=ready_timeout_ms)
+    if not is_valid:
+        return False, f"跳转后发布页未就绪: {reason}"
+
+    try:
+        await page.wait_for_load_state("networkidle", timeout=settle_timeout_ms)
+    except Exception:
+        pass
+    await page.wait_for_timeout(1500)
+
+    if not _is_ks_upload_url(page.url):
+        return False, f"发布页稳定前发生跳转（当前 URL: {page.url}）"
+
+    return True, "发布页已稳定"
+
+
+async def cookie_auth(
+    account_file,
+    proxy: str | None = None,
+    timeout_ms: int = KUAISHOU_COOKIE_AUTH_TIMEOUT_MS,
+):
     async with async_playwright() as playwright:
         browser = await playwright.chromium.launch(**_build_launch_kwargs(headless=True, proxy=proxy))
+        page = None
         try:
             context = await browser.new_context(storage_state=account_file)
             context = await set_init_script(context)
             page = await context.new_page()
-            await page.goto(KUAISHOU_UPLOAD_URL)
-            await page.wait_for_timeout(3000)
+            await page.goto(
+                KUAISHOU_UPLOAD_URL,
+                wait_until="domcontentloaded",
+                timeout=max(KUAISHOU_PAGE_GOTO_TIMEOUT_MS, timeout_ms),
+            )
 
-            # 检查是否被重定向到登录页
-            if "passport.kuaishou.com" in page.url:
-                kuaishou_logger.info(_msg("🥹", "cookie 已失效（跳到登录页）"))
-                return False
-
-            # 检查是否停留在介绍页（未登录状态显示"立即登录"按钮）
-            login_btn = page.get_by_text("立即登录")
-            if await login_btn.count() > 0:
-                kuaishou_logger.info(_msg("🥹", "cookie 已失效（介绍页）"))
-                return False
-
-            # 正向证明：上传按钮存在 = 真正已登录
-            try:
-                upload_btn = page.locator("button[class^='_upload-btn']")
-                await upload_btn.wait_for(state="visible", timeout=10000)
+            is_valid, reason = await _check_ks_cookie_page(page, timeout_ms=timeout_ms)
+            if is_valid:
                 kuaishou_logger.success(_msg("🥳", "cookie 有效"))
                 return True
-            except Exception:
-                # 兜底：旧版检测（"机构服务"元素出现在未登录介绍页）
-                if await _is_ks_cookie_invalid(page):
-                    kuaishou_logger.info(_msg("🥹", "cookie 已失效（机构服务页）"))
-                    return False
-                # 都没命中：保守判定为失效，避免假阳性
-                kuaishou_logger.warning(_msg("😵", "无法确认 cookie 有效性，按失效处理"))
-                return False
+
+            debug_path = await _dump_page_debug(page, "cookie_auth_failed")
+            kuaishou_logger.warning(
+                _msg("😵", f"{reason} | 当前 URL: {page.url} | 调试截图: {debug_path}")
+            )
+            return False
         except Exception as exc:
-            kuaishou_logger.warning(_msg("😵", f"cookie 校验时出错，按失效处理: {exc}"))
+            current_url = page.url if page is not None else ""
+            debug_path = await _dump_page_debug(page, "cookie_auth_error") if page is not None else ""
+            extra = f" | 当前 URL: {current_url}" if current_url else ""
+            if debug_path:
+                extra += f" | 调试截图: {debug_path}"
+            kuaishou_logger.warning(_msg("😵", f"cookie 校验时出错，按失效处理: {exc}{extra}"))
             return False
         finally:
             await browser.close()
@@ -327,14 +432,41 @@ async def get_ks_cookie(
         result = _build_login_result(False, "failed", "快手登录失败", account_file)
         try:
             page = await context.new_page()
-            await page.goto(KUAISHOU_LOGIN_URL)
+            await page.goto(
+                KUAISHOU_LOGIN_URL,
+                wait_until="domcontentloaded",
+                timeout=KUAISHOU_PAGE_GOTO_TIMEOUT_MS,
+            )
             kuaishou_logger.info(_msg("🧍", "请在浏览器里扫码登录快手，小人正在耐心等待"))
 
             qrcode_info = await _save_ks_qrcode(page, account_file, qrcode_callback=qrcode_callback)
             qrcode_path = Path(qrcode_info["image_path"])
 
             for _ in range(max_checks):
-                if page.url.startswith(KUAISHOU_UPLOAD_URL) or await _is_ks_login_page_gone(page):
+                if _is_ks_upload_url(page.url) or await _is_ks_login_page_gone(page):
+                    is_ready, ready_reason = await _wait_for_ks_upload_page_ready(page)
+                    if not is_ready:
+                        if "passport.kuaishou.com" in (page.url or "") and not await _is_ks_login_page_gone(page):
+                            kuaishou_logger.info(_msg("⏳", f"{ready_reason}，继续等待扫码登录"))
+                            await asyncio.sleep(poll_interval)
+                            continue
+                        debug_path = await _dump_page_debug(page, "login_redirect_failed")
+                        kuaishou_logger.error(
+                            _msg(
+                                "😢",
+                                f"快手扫码后未能稳定进入发布页: {ready_reason} | 当前 URL: {page.url} | 调试截图: {debug_path}",
+                            )
+                        )
+                        result = _build_login_result(
+                            False,
+                            "cookie_invalid",
+                            f"快手扫码后未能稳定进入发布页: {ready_reason}",
+                            account_file,
+                            qrcode_info,
+                            page.url,
+                        )
+                        return result
+
                     await context.storage_state(path=account_file)
                     if await cookie_auth(account_file, proxy=proxy):
                         kuaishou_logger.success(_msg("🥳", "快手扫码登录成功，小人开心收工"))
