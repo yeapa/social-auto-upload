@@ -34,9 +34,11 @@ KUAISHOU_PUBLISH_STRATEGY_IMMEDIATE = "immediate"
 KUAISHOU_PUBLISH_STRATEGY_SCHEDULED = "scheduled"
 KUAISHOU_UPLOAD_TIMEOUT_SECONDS = 480
 KUAISHOU_PUBLISH_ATTEMPTS = 3
-KUAISHOU_PAGE_GOTO_TIMEOUT_MS = 60000
-KUAISHOU_LOGIN_REDIRECT_TIMEOUT_MS = 60000
-KUAISHOU_COOKIE_AUTH_TIMEOUT_MS = 45000
+KUAISHOU_PAGE_GOTO_TIMEOUT_MS = 90000
+KUAISHOU_LOGIN_REDIRECT_TIMEOUT_MS = 90000
+KUAISHOU_COOKIE_AUTH_TIMEOUT_MS = 60000
+KUAISHOU_ELEMENT_WAIT_TIMEOUT_MS = 60000
+KUAISHOU_PUBLISH_REDIRECT_TIMEOUT_MS = 30000
 KUAISHOU_POST_LOGIN_SETTLE_TIMEOUT_MS = 10000
 
 
@@ -100,6 +102,10 @@ async def _focus_desc_editor(page) -> None:
     供排查后抛出明确错误，而不是无脑超时。
     """
     label = page.get_by_text("描述")  # 默认子串匹配，"作品描述" 等也能命中
+    try:
+        await label.first.wait_for(state="visible", timeout=KUAISHOU_ELEMENT_WAIT_TIMEOUT_MS)
+    except Exception:
+        pass
     strategies = [
         # 旧结构：『描述』相邻 div
         lambda: label.locator("xpath=following-sibling::div"),
@@ -114,7 +120,7 @@ async def _focus_desc_editor(page) -> None:
     for i, make in enumerate(strategies):
         try:
             loc = make().first
-            await loc.wait_for(state="visible", timeout=8000)
+            await loc.wait_for(state="visible", timeout=15000 if i == 0 else 8000)
             await loc.click(force=True)
             if i > 0:
                 kuaishou_logger.warning(_msg(
@@ -747,26 +753,26 @@ class KSVideo(KSBaseUploader):
         kuaishou_logger.info(_msg("🖼️", "小人准备设置封面"))
 
         cover_label = page.locator("span").filter(has_text="封面设置")
-        await cover_label.wait_for(state="visible", timeout=30000)
+        await cover_label.wait_for(state="visible", timeout=KUAISHOU_ELEMENT_WAIT_TIMEOUT_MS)
         await cover_label.locator("xpath=../following-sibling::div[1]").locator('div').nth(0).click()
 
         modal = page.locator('div[role="document"].ant-modal')
-        await modal.wait_for(state="visible", timeout=30000)
+        await modal.wait_for(state="visible", timeout=KUAISHOU_ELEMENT_WAIT_TIMEOUT_MS)
 
         upload_cover_tab = modal.get_by_text("上传封面", exact=True)
-        await upload_cover_tab.wait_for(state="visible", timeout=10000)
+        await upload_cover_tab.wait_for(state="visible", timeout=30000)
         await upload_cover_tab.click()
 
         file_input = modal.locator('input[type="file"]')
-        await file_input.wait_for(state="attached", timeout=30000)
+        await file_input.wait_for(state="attached", timeout=KUAISHOU_ELEMENT_WAIT_TIMEOUT_MS)
         await file_input.set_input_files(self.thumbnail_path)
         await asyncio.sleep(1)
 
         confirm_button = modal.get_by_role("button", name="确认", exact=True)
-        await confirm_button.wait_for(state="visible", timeout=10000)
+        await confirm_button.wait_for(state="visible", timeout=30000)
         await confirm_button.click()
 
-        await modal.wait_for(state="hidden", timeout=30000)
+        await modal.wait_for(state="hidden", timeout=KUAISHOU_ELEMENT_WAIT_TIMEOUT_MS)
         kuaishou_logger.success(_msg("🥳", "封面已经设置完成"))
 
     async def upload(self, playwright: Playwright) -> None:
@@ -787,13 +793,22 @@ class KSVideo(KSBaseUploader):
         upload_success = False
         try:
             page = await context.new_page()
-            await page.goto(KUAISHOU_UPLOAD_URL)
+            page.set_default_timeout(KUAISHOU_ELEMENT_WAIT_TIMEOUT_MS)
+            page.set_default_navigation_timeout(KUAISHOU_PAGE_GOTO_TIMEOUT_MS)
+            await page.goto(
+                KUAISHOU_UPLOAD_URL,
+                wait_until="domcontentloaded",
+                timeout=KUAISHOU_PAGE_GOTO_TIMEOUT_MS,
+            )
             kuaishou_logger.info(_msg("🏃", f"小人开始搬运视频: {self.title}.mp4"))
             kuaishou_logger.info(_msg("🧭", "小人正在赶往快手上传主页"))
-            await page.wait_for_url(KUAISHOU_UPLOAD_URL_PATTERN)
+            await page.wait_for_url(
+                KUAISHOU_UPLOAD_URL_PATTERN,
+                timeout=KUAISHOU_PAGE_GOTO_TIMEOUT_MS,
+            )
 
-            upload_button = page.locator("button[class^='_upload-btn']")
-            await upload_button.wait_for(state="visible", timeout=10000)
+            upload_button = page.locator(KUAISHOU_UPLOAD_BUTTON_SELECTOR)
+            await upload_button.wait_for(state="visible", timeout=KUAISHOU_ELEMENT_WAIT_TIMEOUT_MS)
 
             async with page.expect_file_chooser() as fc_info:
                 await upload_button.click()
@@ -872,7 +887,10 @@ class KSVideo(KSBaseUploader):
                     await asyncio.sleep(1)
                     await _click_visible_publish_confirm(page)
 
-                    await page.wait_for_url(KUAISHOU_MANAGE_URL_PATTERN, timeout=5000)
+                    await page.wait_for_url(
+                        KUAISHOU_MANAGE_URL_PATTERN,
+                        timeout=KUAISHOU_PUBLISH_REDIRECT_TIMEOUT_MS,
+                    )
                     kuaishou_logger.success(_msg("🥳", "视频发布成功，小人开心收工"))
                     break
                 except Exception as exc:
@@ -951,8 +969,8 @@ class KSNote(KSBaseUploader):
         await page.wait_for_timeout(1000)
 
         kuaishou_logger.info(_msg("📤", "小人正在上传图片"))
-        upload_button = page.locator("button[class^='_upload-btn']").filter(has_text="上传图片")
-        await upload_button.wait_for(state="visible", timeout=10000)
+        upload_button = page.locator(KUAISHOU_UPLOAD_BUTTON_SELECTOR).filter(has_text="上传图片")
+        await upload_button.wait_for(state="visible", timeout=KUAISHOU_ELEMENT_WAIT_TIMEOUT_MS)
 
         async with page.expect_file_chooser() as fc_info:
             await upload_button.click()
@@ -1020,7 +1038,10 @@ class KSNote(KSBaseUploader):
                 if await confirm_button.count() > 0:
                     await confirm_button.click()
 
-                await page.wait_for_url(KUAISHOU_MANAGE_URL_PATTERN, timeout=5000)
+                await page.wait_for_url(
+                    KUAISHOU_MANAGE_URL_PATTERN,
+                    timeout=KUAISHOU_PUBLISH_REDIRECT_TIMEOUT_MS,
+                )
                 kuaishou_logger.success(_msg("🥳", "图文发布成功，小人开心收工"))
                 break
             except Exception as exc:
@@ -1047,9 +1068,18 @@ class KSNote(KSBaseUploader):
         upload_success = False
         try:
             page = await context.new_page()
-            await page.goto(KUAISHOU_UPLOAD_URL)
+            page.set_default_timeout(KUAISHOU_ELEMENT_WAIT_TIMEOUT_MS)
+            page.set_default_navigation_timeout(KUAISHOU_PAGE_GOTO_TIMEOUT_MS)
+            await page.goto(
+                KUAISHOU_UPLOAD_URL,
+                wait_until="domcontentloaded",
+                timeout=KUAISHOU_PAGE_GOTO_TIMEOUT_MS,
+            )
             kuaishou_logger.info(_msg("🧭", "小人正在赶往快手图文发布页"))
-            await page.wait_for_url(KUAISHOU_UPLOAD_URL_PATTERN)
+            await page.wait_for_url(
+                KUAISHOU_UPLOAD_URL_PATTERN,
+                timeout=KUAISHOU_PAGE_GOTO_TIMEOUT_MS,
+            )
 
             await self.upload_note_content(page)
             upload_success = True
