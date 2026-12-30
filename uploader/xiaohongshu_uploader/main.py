@@ -558,13 +558,134 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
             pass
         return False
 
+    async def _is_button_disabled(self, button) -> str:
+        try:
+            if not await button.is_enabled():
+                return "disabled"
+        except Exception:
+            pass
+        try:
+            if await button.get_attribute("aria-disabled") == "true":
+                return "aria-disabled=true"
+        except Exception:
+            pass
+        try:
+            cls = await button.get_attribute("class") or ""
+            if "disabled" in cls.split():
+                return "class=disabled"
+        except Exception:
+            pass
+        return ""
+
+    async def _find_publish_target(self, page: Page, button_text: str) -> dict | None:
+        # 1. 新版小红书创作者中心使用自定义 Web Component <xhs-publish-btn>（closed shadow root），
+        #    常规 button 选择器无法穿透 Shadow DOM，需直接读取宿主元素属性。
+        widgets = page.locator("xhs-publish-btn")
+        widget_count = await widgets.count()
+        for i in range(widget_count):
+            widget = widgets.nth(i)
+            try:
+                if not await widget.is_visible():
+                    continue
+                is_publish = await widget.get_attribute("is-publish")
+                if is_publish == "false":
+                    continue
+                submit_text = (
+                    await widget.get_attribute("submit-text") or button_text
+                ).strip() or button_text
+                submit_disabled = await widget.get_attribute("submit-disabled")
+                submit_loading = await widget.get_attribute("submit-loading")
+                is_save_draft = await widget.get_attribute("is-save-draft")
+                disabled_reason = ""
+                if submit_disabled == "true":
+                    disabled_reason = "submit-disabled=true"
+                elif submit_loading == "true":
+                    disabled_reason = "submit-loading=true"
+                return {
+                    "locator": widget,
+                    "is_widget": True,
+                    "label": submit_text,
+                    "disabled_reason": disabled_reason,
+                    "is_save_draft": is_save_draft != "false",
+                }
+            except Exception:
+                continue
+
+        # 2. 旧版发布页按钮（优先主发布区红色按钮，其次精确文本，最后模糊匹配并排除侧边栏「发布笔记」）
+        candidate_groups = [
+            (page.locator(".publish-page-publish-btn button.bg-red"), False),
+            (
+                page.locator("button").filter(
+                    has_text=re.compile(rf"^\s*{re.escape(button_text)}\s*$")
+                ),
+                False,
+            ),
+            (page.locator(f'button:has-text("{button_text}")'), True),
+        ]
+        for group, exclude_sidebar_nav in candidate_groups:
+            count = await group.count()
+            for i in range(count - 1, -1, -1):
+                btn = group.nth(i)
+                try:
+                    if not await btn.is_visible():
+                        continue
+                    label = (await btn.inner_text()).strip() or button_text
+                    if exclude_sidebar_nav and button_text == "发布" and "发布笔记" in label:
+                        continue
+                    return {
+                        "locator": btn,
+                        "is_widget": False,
+                        "label": label,
+                        "disabled_reason": await self._is_button_disabled(btn),
+                        "is_save_draft": False,
+                    }
+                except Exception:
+                    continue
+
+        return None
+
     async def _find_publish_button(self, page: Page, button_text: str):
-        exact = page.locator("button").filter(
-            has_text=re.compile(rf"^\s*{re.escape(button_text)}\s*$")
-        )
-        if await exact.count():
-            return exact.last
+        target = await self._find_publish_target(page, button_text)
+        if target is not None:
+            return target["locator"]
         return page.locator(f'button:has-text("{button_text}")').last
+
+    async def _click_publish_target(self, page: Page, target: dict) -> None:
+        if target["is_widget"]:
+            widget = target["locator"]
+            await widget.scroll_into_view_if_needed(timeout=5000)
+            await asyncio.sleep(0.2)
+            box = await widget.bounding_box()
+            if not box or box.get("width", 0) <= 0 or box.get("height", 0) <= 0:
+                raise RuntimeError("无法获取 <xhs-publish-btn> 的有效边界坐标")
+
+            if target.get("is_save_draft", True):
+                # 左侧为「暂存离开」，右侧为「发布/定时发布」：
+                # 容器仅包裹按钮时取 65% 宽度处；整栏居中较宽时限在中心偏右 75px。
+                offset_x = min(box["width"] * 0.65, box["width"] / 2 + 75)
+            else:
+                offset_x = box["width"] / 2
+
+            target_x = box["x"] + offset_x
+            target_y = box["y"] + box["height"] / 2
+            xiaohongshu_logger.info(
+                _msg(
+                    "🖱️",
+                    f"点击新版 <xhs-publish-btn> 发布区域 ({target_x:.0f}, {target_y:.0f}) "
+                    f"[box={box['x']:.0f},{box['y']:.0f} {box['width']:.0f}x{box['height']:.0f}]",
+                )
+            )
+            await page.mouse.move(target_x, target_y)
+            await asyncio.sleep(0.1)
+            await page.mouse.click(target_x, target_y)
+            return
+
+        btn = target["locator"]
+        try:
+            await btn.scroll_into_view_if_needed(timeout=5000)
+        except Exception:
+            pass
+        await btn.click(timeout=10000)
 
     async def _read_upload_status_hint(self, page: Page) -> str:
         try:
@@ -600,11 +721,13 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
                 return
 
             try:
-                publish_btn = await self._find_publish_button(page, button_text)
-                if await publish_btn.count() and await publish_btn.is_visible():
-                    if await publish_btn.is_enabled():
-                        xiaohongshu_logger.info(_msg("🚀", f"点击「{button_text}」按钮提交{content_label}"))
-                        await publish_btn.click(timeout=10000)
+                target = await self._find_publish_target(page, button_text)
+                if target is not None:
+                    if not target["disabled_reason"]:
+                        xiaohongshu_logger.info(
+                            _msg("🚀", f"点击「{target['label']}」按钮提交{content_label}")
+                        )
+                        await self._click_publish_target(page, target)
                         try:
                             await page.wait_for_url(
                                 XHS_PUBLISH_SUCCESS_URL_PATTERN,
@@ -623,12 +746,26 @@ class XiaoHongShuBaseUploader(BaseVideoUploader):
                         if now - last_wait_log >= 10:
                             last_wait_log = now
                             hint = await self._read_upload_status_hint(page)
-                            btn_label = (await publish_btn.inner_text()).strip()
                             suffix = f"（状态: {hint}）" if hint else ""
                             xiaohongshu_logger.info(
-                                _msg("⏳", f"{content_label}仍在上传或处理中，「{btn_label}」按钮暂不可点，继续等待{suffix}")
+                                _msg(
+                                    "⏳",
+                                    f"{content_label}仍在上传或处理中，「{target['label']}」按钮暂不可点"
+                                    f"（{target['disabled_reason']}），继续等待{suffix}",
+                                )
                             )
                 else:
+                    now = loop.time()
+                    if now - last_wait_log >= 10:
+                        last_wait_log = now
+                        hint = await self._read_upload_status_hint(page)
+                        suffix = f"（状态: {hint}）" if hint else ""
+                        xiaohongshu_logger.info(
+                            _msg(
+                                "⏳",
+                                f"暂未找到可见的「{button_text}」发布按钮（含 <xhs-publish-btn>），继续等待{suffix}",
+                            )
+                        )
                     await asyncio.sleep(2)
                     if await self._is_publish_succeeded(page):
                         xiaohongshu_logger.success(
